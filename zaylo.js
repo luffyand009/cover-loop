@@ -17,11 +17,11 @@ const DB_NAME = process.env.DB_NAME || "coverloop";
 // Screenshot ke according
 const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "zy";
 const RESPONSE_COLLECTION =
-  process.env.ZAYLO_RESPONSE_COLLECTION || "zaylo_responses";
+  process.env.ZAYLO_RESPONSE_COLLECTION || "zaylo_responsess";
 
 const PINCODE_EXCEL_PATH =
   process.env.PINCODE_EXCEL_PATH ||
-  path.join(__dirname, "pincodes.xlsx");
+  path.join(__dirname, "zaylo.xlsx");
 
 const PINCODE_SHEET_NAME = process.env.PINCODE_SHEET_NAME || "";
 const PINCODE_COLUMN_NAME = process.env.PINCODE_COLUMN_NAME || "pincode";
