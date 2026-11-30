@@ -7,10 +7,7 @@ const { MongoClient } = require("mongodb");
 // ==========================================
 // 1. CONFIGURATION & CONSTANTS
 // ==========================================
-const MONGO_URI =
-  process.env.MONGO_URI_COVER ||
-  process.env.MONGO_URI ||
-  "mongodb://localhost:27017";
+const MONGO_URI = process.env.MONGO_URI_COVER || process.env.MONGO_URI;
 const DB_NAME = process.env.DB_NAME || "coverloop";
 const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "keshvadb";
 const RESPONSE_COLLECTION =
@@ -529,6 +526,13 @@ async function processSingleLead(doc) {
 // 7. CONTINUOUS DATABASE WORKER LOOP
 // ==========================================
 async function startWorker() {
+  if (!MONGO_URI) {
+    console.error(
+      "❌ Missing MONGO_URI_COVER or MONGO_URI in .env. Refusing to fallback to localhost."
+    );
+    process.exit(1);
+  }
+
   allowedPincodeSet = loadPincodesFromExcel();
 
   console.log("====================================================");
