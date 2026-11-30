@@ -25,15 +25,6 @@ const ALLOWED_PINCODES = [
   // "831004",
 ];
 
-// Dummy / Test Data Blocklist
-const BLOCKED_MOBILES = new Set([
-  "9876543210",
-  "9999999999",
-  "1234567890",
-  "0000000000",
-]);
-const BLOCKED_PANS = new Set(["ABCDE1234F", "AAAAA0000A", "XXXXX0000X"]);
-
 const BATCH_LIMIT = Number(process.env.BATCH_SIZE || 50);
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 60000);
 const DAILY_LIMIT = parseInt(
@@ -307,13 +298,6 @@ function normalizeAndValidateLead(doc) {
     .replace(/\D/g, "")
     .slice(0, 6);
 
-  if (BLOCKED_MOBILES.has(mobile) || BLOCKED_PANS.has(pan)) {
-    return {
-      valid: false,
-      reason: `Blocked dummy test data (${mobile} / ${pan})`,
-    };
-  }
-
   if (!first_name || !last_name) return { valid: false, reason: "Missing name" };
   if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan))
     return { valid: false, reason: `Invalid PAN: ${pan}` };
@@ -367,11 +351,6 @@ function normalizeAndValidateLead(doc) {
 function buildPendingQuery() {
   const conditions = [
     { "lenders.zaylo.processed": { $ne: true } },
-    {
-      phone: { $nin: Array.from(BLOCKED_MOBILES) },
-      mobile: { $nin: Array.from(BLOCKED_MOBILES) },
-      pan: { $nin: Array.from(BLOCKED_PANS) },
-    },
     {
       $expr: {
         $gte: [
