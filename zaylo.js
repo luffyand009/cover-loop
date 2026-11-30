@@ -29,7 +29,12 @@ const ALLOWED_PINCODES = [
 ];
 
 // Dummy / Test Data Blocklist
-const BLOCKED_MOBILES = new Set(["9876543210", "9999999999", "1234567890", "0000000000"]);
+const BLOCKED_MOBILES = new Set([
+  "9876543210",
+  "9999999999",
+  "1234567890",
+  "0000000000",
+]);
 const BLOCKED_PANS = new Set(["ABCDE1234F", "AAAAA0000A", "XXXXX0000X"]);
 
 const BATCH_LIMIT = Number(process.env.BATCH_SIZE || 50);
@@ -99,11 +104,15 @@ function loadPincodesFromExcel() {
     }
 
     if (pincodes.size > 0) {
-      console.log(`📍 Loaded ${pincodes.size} pincodes from Excel: ${PINCODE_EXCEL_PATH}`);
+      console.log(
+        `📍 Loaded ${pincodes.size} pincodes from Excel: ${PINCODE_EXCEL_PATH}`
+      );
       return pincodes;
     }
   } catch (err) {
-    console.warn(`⚠️ Could not read Excel pincodes (${PINCODE_EXCEL_PATH}): ${err.message}`);
+    console.warn(
+      `⚠️ Could not read Excel pincodes (${PINCODE_EXCEL_PATH}): ${err.message}`
+    );
   }
 
   for (const p of ALLOWED_PINCODES) {
@@ -114,7 +123,9 @@ function loadPincodesFromExcel() {
   }
 
   if (pincodes.size > 0) {
-    console.log(`📍 Using ${pincodes.size} fallback pincodes from ALLOWED_PINCODES.`);
+    console.log(
+      `📍 Using ${pincodes.size} fallback pincodes from ALLOWED_PINCODES.`
+    );
   } else {
     console.log("📍 No pincode filter active (ALL pincodes allowed).");
   }
@@ -137,7 +148,9 @@ function encryptPayload(payload) {
   const cipher = crypto.createCipheriv("aes-256-cbc", getDerivedKey(), iv);
   const encryptedHex =
     cipher.update(plaintext, "utf8", "hex") + cipher.final("hex");
-  return Buffer.from(`${iv.toString("hex")}:${encryptedHex}`).toString("base64url");
+  return Buffer.from(`${iv.toString("hex")}:${encryptedHex}`).toString(
+    "base64url"
+  );
 }
 
 function decryptPayload(base64urlData) {
@@ -199,13 +212,17 @@ function parseDobDate(rawDob) {
   // YYYY-MM-DD or YYYY/MM/DD
   let match = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
   if (match) {
-    return new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+    return new Date(
+      Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+    );
   }
 
   // DD-MM-YYYY or DD/MM/YYYY
   match = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
   if (match) {
-    return new Date(Date.UTC(Number(match[3]), Number(match[2]) - 1, Number(match[1])));
+    return new Date(
+      Date.UTC(Number(match[3]), Number(match[2]) - 1, Number(match[1]))
+    );
   }
 
   const parsed = new Date(str);
@@ -227,14 +244,19 @@ function calculateAge(rawDob, refDate = new Date()) {
 
   let age = refDate.getUTCFullYear() - dob.getUTCFullYear();
   const monthDiff = refDate.getUTCMonth() - dob.getUTCMonth();
-  if (monthDiff < 0 || (monthDiff === 0 && refDate.getUTCDate() < dob.getUTCDate())) {
+  if (
+    monthDiff < 0 ||
+    (monthDiff === 0 && refDate.getUTCDate() < dob.getUTCDate())
+  ) {
     age--;
   }
   return age;
 }
 
 function extractFullName(doc) {
-  const direct = String(doc.name || doc.fullName || doc.full_name || "").trim();
+  const direct = String(
+    doc.name || doc.fullName || doc.full_name || ""
+  ).trim();
   if (direct) return direct;
 
   const first = String(doc.first_name || doc.firstName || "").trim();
@@ -266,7 +288,11 @@ function normalizeAndValidateLead(doc) {
 
   const salary = Number(
     String(
-      doc.salary || doc.monthlyIncome || doc.monthly_income || doc.income || "0"
+      doc.salary ||
+        doc.monthlyIncome ||
+        doc.monthly_income ||
+        doc.income ||
+        "0"
     ).replace(/[^0-9.]/g, "")
   );
 
@@ -275,7 +301,9 @@ function normalizeAndValidateLead(doc) {
   ).toUpperCase();
   const employment_type = empRaw.includes("SELF") ? "SELF_EMPLOYED" : "SALARIED";
 
-  const modeRaw = String(doc.salary_mode || doc.salaryMode || "BANK").toUpperCase();
+  const modeRaw = String(
+    doc.salary_mode || doc.salaryMode || "BANK"
+  ).toUpperCase();
   const salary_mode = modeRaw === "CASH" ? "CASH" : "BANK";
 
   const pincode = String(doc.pincode || doc.pinCode || doc.pin || "")
@@ -283,7 +311,10 @@ function normalizeAndValidateLead(doc) {
     .slice(0, 6);
 
   if (BLOCKED_MOBILES.has(mobile) || BLOCKED_PANS.has(pan)) {
-    return { valid: false, reason: `Blocked dummy test data (${mobile} / ${pan})` };
+    return {
+      valid: false,
+      reason: `Blocked dummy test data (${mobile} / ${pan})`,
+    };
   }
 
   if (!first_name || !last_name) return { valid: false, reason: "Missing name" };
@@ -296,13 +327,19 @@ function normalizeAndValidateLead(doc) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dob))
     return { valid: false, reason: `Invalid DOB: ${dob}` };
   if (age === null || age < MIN_AGE || age > MAX_AGE)
-    return { valid: false, reason: `Age out of range (${MIN_AGE}-${MAX_AGE}): ${age}` };
+    return {
+      valid: false,
+      reason: `Age out of range (${MIN_AGE}-${MAX_AGE}): ${age}`,
+    };
   if (!Number.isFinite(salary) || salary < MIN_SALARY)
     return { valid: false, reason: `Salary < ${MIN_SALARY}: ${salary}` };
 
   if (allowedPincodeSet.size > 0) {
     if (!/^\d{6}$/.test(pincode) || !allowedPincodeSet.has(pincode)) {
-      return { valid: false, reason: `Unserviceable Pincode: ${pincode || "MISSING"}` };
+      return {
+        valid: false,
+        reason: `Unserviceable Pincode: ${pincode || "MISSING"}`,
+      };
     }
   }
 
@@ -313,7 +350,9 @@ function normalizeAndValidateLead(doc) {
     mobile,
     consent: true,
     consent_ip: doc.consent_ip || doc.ipAddress || ZAYLO_CONFIG.DEFAULT_CONSENT_IP,
-    consent_timestamp: doc.consent_timestamp ? Number(doc.consent_timestamp) : Date.now(),
+    consent_timestamp: doc.consent_timestamp
+      ? Number(doc.consent_timestamp)
+      : Date.now(),
     personal_email,
     dob,
     employment_type,
@@ -350,7 +389,12 @@ function buildPendingQuery() {
                         {
                           $ifNull: [
                             "$monthlyIncome",
-                            { $ifNull: ["$monthly_income", { $ifNull: ["$income", "0"] }] },
+                            {
+                              $ifNull: [
+                                "$monthly_income",
+                                { $ifNull: ["$income", "0"] },
+                              ],
+                            },
                           ],
                         },
                       ],
@@ -408,7 +452,9 @@ async function processSingleLead(doc) {
 
   if (createRes.httpStatus === 401 || createRes.httpStatus === 403) {
     throw new Error(
-      `CRITICAL_AUTH_ERROR (${createRes.httpStatus}): ${JSON.stringify(createRes.body)}`
+      `CRITICAL_AUTH_ERROR (${createRes.httpStatus}): ${JSON.stringify(
+        createRes.body
+      )}`
     );
   }
 
@@ -488,7 +534,9 @@ async function startWorker() {
   console.log("====================================================");
   console.log("🚀 Zaylo Lead Sync Worker Initiated");
   console.log(`🎯 Today's Quota: ${DAILY_LIMIT} leads`);
-  console.log(`💼 Filter: Age ${MIN_AGE}-${MAX_AGE} | Net Monthly Salary >= ₹${MIN_SALARY}`);
+  console.log(
+    `💼 Filter: Age ${MIN_AGE}-${MAX_AGE} | Net Monthly Salary >= ₹${MIN_SALARY}`
+  );
   console.log(
     `📄 Pincode File: ${PINCODE_EXCEL_PATH} (${allowedPincodeSet.size} active pincodes)`
   );
@@ -508,7 +556,10 @@ async function startWorker() {
     const collection = db.collection(LEAD_COLLECTION);
     const responseCollection = db.collection(RESPONSE_COLLECTION);
 
-    await collection.createIndex({ "lenders.zaylo.processed": 1, createdAt: -1 });
+    await collection.createIndex({
+      "lenders.zaylo.processed": 1,
+      createdAt: -1,
+    });
     await responseCollection.createIndex({ userId: 1, createdAt: -1 });
 
     const pendingQuery = buildPendingQuery();
@@ -587,7 +638,9 @@ async function startWorker() {
         } catch (err) {
           console.error(`   -> Error on ${doc._id}:`, err.message);
           if (err.message.startsWith("CRITICAL_AUTH_ERROR")) {
-            console.error("CRITICAL: Auth/IP error. Pausing worker for 5 minutes...");
+            console.error(
+              "CRITICAL: Auth/IP error. Pausing worker for 5 minutes..."
+            );
             await sleep(5 * 60 * 1000);
             break;
           }
@@ -599,7 +652,9 @@ async function startWorker() {
       }
     }
 
-    console.log(`\n🎉 Zaylo Worker Finished! Total ${totalProcessedToday} leads processed.`);
+    console.log(
+      `\n🎉 Zaylo Worker Finished! Total ${totalProcessedToday} leads processed.`
+    );
   } catch (fatalErr) {
     console.error("MongoDB Connection / Fatal Error:", fatalErr);
     process.exitCode = 1;
