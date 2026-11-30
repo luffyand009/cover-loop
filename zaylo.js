@@ -7,15 +7,18 @@ const { MongoClient } = require("mongodb");
 // ==========================================
 // 1. CONFIGURATION & CONSTANTS
 // ==========================================
-const MONGO_URI = process.env.MONGO_URI_COVER || process.env.MONGO_URI;
+const DEFAULT_MONGO_URI =
+  "mongodb://coverloopAdmin:coverloops_runbasedvisahl@72.61.241.6:27017/coverloop?authSource=coverloop";
+const MONGO_URI =
+  process.env.MONGO_URI_COVER || process.env.MONGO_URI || DEFAULT_MONGO_URI;
 const DB_NAME = process.env.DB_NAME || "coverloop";
-const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "keshvadb";
+const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "zy";
 const RESPONSE_COLLECTION =
   process.env.ZAYLO_RESPONSE_COLLECTION || "zaylo_responses";
 
 // Excel / XLS Pincode File Config
 const PINCODE_EXCEL_PATH =
-  process.env.PINCODE_EXCEL_PATH || path.join(__dirname, "pincodes.xlsx");
+  process.env.PINCODE_EXCEL_PATH || path.join(__dirname, "zaylo.xlsx");
 const PINCODE_SHEET_NAME = process.env.PINCODE_SHEET_NAME || "";
 const PINCODE_COLUMN_NAME = process.env.PINCODE_COLUMN_NAME || "pincode";
 
@@ -505,13 +508,6 @@ async function processSingleLead(doc) {
 // 7. CONTINUOUS DATABASE WORKER LOOP
 // ==========================================
 async function startWorker() {
-  if (!MONGO_URI) {
-    console.error(
-      "❌ Missing MONGO_URI_COVER or MONGO_URI in .env. Refusing to fallback to localhost."
-    );
-    process.exit(1);
-  }
-
   allowedPincodeSet = loadPincodesFromExcel();
 
   console.log("====================================================");
