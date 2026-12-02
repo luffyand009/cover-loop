@@ -1,6 +1,8 @@
 require('dotenv').config();
 const { MongoClient } = require('mongodb');
 const axios = require('axios');
+const http = require('http');
+const https = require('https');
 const path = require('path');
 const XLSX = require('xlsx');
 
@@ -22,11 +24,8 @@ const PINCODE_EXCEL_PATH =
 const PINCODE_SHEET_NAME = process.env.PINCODE_SHEET_NAME || '';
 const PINCODE_COLUMN_NAME = process.env.PINCODE_COLUMN_NAME || 'pincode';
 
-// Fallback Pincode List (agar Excel file na ho ya khali ho)
-const ALLOWED_PINCODES = [
-  // '110001',
-  // '831004',
-];
+// Fallback Pincode List
+const ALLOWED_PINCODES = [];
 
 // Eligibility Filters
 const MIN_INCOME = Number(process.env.MIN_INCOME || 20000);
@@ -48,16 +47,19 @@ const CONFIG = {
     process.env.MONEYBRO_ONBOARDING_URL ||
     'https://web.moneybro.in/onboard/?referral_code=Covermantra_50#/login/borrower',
 
-  batchSize: Number(process.env.BATCH_SIZE || 50),
-  delayMs: Number(process.env.DELAY_MS || 15000),
-  idleWaitMs: Number(process.env.IDLE_WAIT_MS || 60000),
+  // SPEED SETTINGS
+  concurrency: Number(process.env.CONCURRENCY || 5),     // Parallel requests at once
+  batchSize: Number(process.env.BATCH_SIZE || 100),      // DB fetch batch size
+  delayMs: Number(process.env.DELAY_MS || 500),          // Reduced from 15000ms to 500ms
+  idleWaitMs: Number(process.env.IDLE_WAIT_MS || 15000), // Reduced idle poll wait
   dailyLimit: parseInt(process.argv[2] || process.env.DAILY_LIMIT || '1000', 10),
 };
 
 // ==========================================
-// 2. CLIENT & AUTH STATE
+// 2. CLIENT & AUTH STATE (WITH KEEP-ALIVE)
 // ==========================================
 let authToken = null;
+let loginPromise = null;
 let cachedFormMeta = null;
 let isShuttingDown = false;
 let allowedPincodeSet = new Set();
@@ -71,6 +73,9 @@ const apiClient = axios.create({
     'cloudbankin-tenantid': CONFIG.tenantId,
   },
   timeout: 30000,
+  // Reuse TCP/SSL sockets across parallel requests
+  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 25 }),
+  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 25 }),
 });
 
 function loadPincodesFromExcel() {
@@ -87,19 +92,14 @@ function loadPincodesFromExcel() {
 
       for (const row of rows) {
         let rawPin = '';
-
-        // Exact or case-insensitive column match
         for (const [key, val] of Object.entries(row)) {
           if (String(key).trim().toLowerCase() === targetColLower) {
             rawPin = val;
             break;
           }
         }
-
-        // Agar column name match na ho to pehli column ki value le lo
         if (!rawPin) {
-          const firstVal = Object.values(row)[0];
-          rawPin = firstVal;
+          rawPin = Object.values(row)[0];
         }
 
         const cleaned = String(rawPin || '').replace(/\D/g, '').trim();
@@ -234,22 +234,34 @@ function buildPendingQuery() {
   return { $and: conditions };
 }
 
-async function login() {
-  const res = await apiClient.post('/authentication/login', {
-    username: CONFIG.username,
-    password: CONFIG.password,
-    recaptcha_token: '',
-  });
+// Mutex-protected login so parallel requests don't fire multiple /login calls on 401
+async function login(force = false) {
+  if (authToken && !force) return authToken;
+  if (loginPromise) return loginPromise;
 
-  const data = res.data || {};
-  if (!data.authenticated || !data.base64EncodedAuthenticationKey) {
-    throw new Error(`Authentication rejected: ${JSON.stringify(data)}`);
-  }
+  loginPromise = (async () => {
+    try {
+      const res = await apiClient.post('/authentication/login', {
+        username: CONFIG.username,
+        password: CONFIG.password,
+        recaptcha_token: '',
+      });
 
-  authToken = data.base64EncodedAuthenticationKey;
-  apiClient.defaults.headers.common.Authorization = `Basic ${authToken}`;
-  console.log(`[AUTH] Logged in (userId: ${data.userId}, staffId: ${data.staffId})`);
-  return authToken;
+      const data = res.data || {};
+      if (!data.authenticated || !data.base64EncodedAuthenticationKey) {
+        throw new Error(`Authentication rejected: ${JSON.stringify(data)}`);
+      }
+
+      authToken = data.base64EncodedAuthenticationKey;
+      apiClient.defaults.headers.common.Authorization = `Basic ${authToken}`;
+      console.log(`[AUTH] Logged in (userId: ${data.userId}, staffId: ${data.staffId})`);
+      return authToken;
+    } finally {
+      loginPromise = null;
+    }
+  })();
+
+  return loginPromise;
 }
 
 async function apiRequest(config, retry = true) {
@@ -260,7 +272,7 @@ async function apiRequest(config, retry = true) {
   } catch (err) {
     if (err.response?.status === 401 && retry) {
       console.warn('[AUTH] Token expired (401). Re-logging in...');
-      await login();
+      await login(true);
       return apiRequest(config, false);
     }
     throw err;
@@ -425,8 +437,127 @@ async function saveLead(lead, includeReferralCode = true) {
 
     const saveError = new Error(`Save failed (${status || 'ERR'}): ${errMsg}`);
     saveError.apiResponse = errData || err.message;
+    saveError.status = status;
+    saveError.retryAfter = err.response?.headers?.['retry-after'];
     throw saveError;
   }
+}
+
+// Process a single lead (Dedupe + Save) with automatic rate-limit retry
+async function processSingleLead(doc) {
+  const mobile = String(doc.mobile || doc.phone || '').replace(/\D/g, '').slice(-10);
+  const email = String(doc.email || 'support@covermantra.in').trim().toLowerCase();
+  const pan = String(doc.pan || '').trim().toUpperCase();
+
+  while (!isShuttingDown) {
+    try {
+      const dedupe = await checkDedupe(mobile, email, pan);
+      const now = new Date();
+
+      if (dedupe?.matched) {
+        const errorMsg = `Dedupe matched: ${JSON.stringify(dedupe.matches)}`;
+        return {
+          status: 'DUPLICATE',
+          mobile,
+          leadUpdate: {
+            updateOne: {
+              filter: { _id: doc._id },
+              update: {
+                $set: {
+                  moneybroStatus: 'DUPLICATE',
+                  moneybroError: errorMsg,
+                  moneybroSyncedAt: now,
+                },
+              },
+            },
+          },
+          logDoc: {
+            userId: doc._id,
+            mobile,
+            pan,
+            status: 'DUPLICATE',
+            error: errorMsg,
+            response: dedupe,
+            createdAt: now,
+          },
+        };
+      }
+
+      const { recordId, rawResponse, payload } = await saveLead(doc, true);
+      const syncedAt = new Date();
+
+      return {
+        status: 'PUSHED',
+        mobile,
+        recordId,
+        leadUpdate: {
+          updateOne: {
+            filter: { _id: doc._id },
+            update: {
+              $set: {
+                moneybroStatus: 'PUSHED',
+                moneybroRecordId: recordId,
+                moneybroOnboardingUrl: CONFIG.utmOnboardingUrl,
+                moneybroError: null,
+                moneybroSyncedAt: syncedAt,
+              },
+            },
+          },
+        },
+        logDoc: {
+          userId: doc._id,
+          mobile,
+          pan,
+          recordId,
+          onboardingUrl: CONFIG.utmOnboardingUrl,
+          status: 'SUCCESS',
+          requestPayload: payload,
+          response: rawResponse,
+          createdAt: syncedAt,
+        },
+      };
+    } catch (err) {
+      const status = err.status || err.response?.status;
+      if (status === 429 || status === 503) {
+        const retryAfter = parseInt(err.retryAfter || err.response?.headers?.['retry-after'] || '5', 10);
+        console.warn(`⚠️ Rate Limit / Server Busy (${status}) on ${mobile}. Backing off ${retryAfter}s...`);
+        await sleep(retryAfter * 1000);
+        continue;
+      }
+
+      const isDuplicate = String(err.message || '').toLowerCase().includes('already exists');
+      const failStatus = isDuplicate ? 'DUPLICATE' : 'FAILED';
+      const failedAt = new Date();
+
+      return {
+        status: failStatus,
+        mobile,
+        error: err.message,
+        leadUpdate: {
+          updateOne: {
+            filter: { _id: doc._id },
+            update: {
+              $set: {
+                moneybroStatus: failStatus,
+                moneybroError: err.message,
+                moneybroSyncedAt: failedAt,
+              },
+            },
+          },
+        },
+        logDoc: {
+          userId: doc._id,
+          mobile,
+          pan,
+          status: failStatus,
+          error: err.message,
+          response: err.apiResponse || err.response?.data || null,
+          createdAt: failedAt,
+        },
+      };
+    }
+  }
+  return null;
 }
 
 // ==========================================
@@ -436,8 +567,8 @@ async function startWorker() {
   allowedPincodeSet = loadPincodesFromExcel();
 
   console.log('====================================================');
-  console.log('🚀 MoneyBro Lead Sync Worker Initiated');
-  console.log(`🎯 Today's Quota: ${CONFIG.dailyLimit} leads`);
+  console.log('🚀 MoneyBro High-Speed Lead Sync Worker Initiated');
+  console.log(`🎯 Today's Quota: ${CONFIG.dailyLimit} leads | Concurrency: ${CONFIG.concurrency}x`);
   console.log(`💼 Filter: Salaried | Income >= ${MIN_INCOME} | Age ${MIN_AGE}-${MAX_AGE}`);
   console.log(`📄 Pincode File: ${PINCODE_EXCEL_PATH} (${allowedPincodeSet.size} active pincodes)`);
   console.log(`📂 Database: ${DB_NAME} | Leads: ${LEAD_COLLECTION} | Logs: ${RESPONSE_COLLECTION}`);
@@ -476,126 +607,40 @@ async function startWorker() {
 
       if (!pendingLeads || pendingLeads.length === 0) {
         console.log(
-          `[LOOP] Koi eligible pending lead nahi bachi (Salaried, Income >= ${MIN_INCOME}, Age ${MIN_AGE}-${MAX_AGE}). ${CONFIG.idleWaitMs / 1000}s baad check karega...`
+          `[LOOP] Koi eligible pending lead nahi bachi. ${CONFIG.idleWaitMs / 1000}s baad check karega...`
         );
         await sleep(CONFIG.idleWaitMs);
         continue;
       }
 
-      for (let i = 0; i < pendingLeads.length; i++) {
+      // Process in parallel chunks of CONFIG.concurrency
+      for (let i = 0; i < pendingLeads.length; i += CONFIG.concurrency) {
         if (isShuttingDown || totalProcessedToday >= CONFIG.dailyLimit) break;
 
-        const doc = pendingLeads[i];
-        const mobile = String(doc.mobile || doc.phone || '').replace(/\D/g, '').slice(-10);
-        const email = String(doc.email || 'support@covermantra.in').trim().toLowerCase();
-        const pan = String(doc.pan || '').trim().toUpperCase();
+        const chunk = pendingLeads.slice(i, i + CONFIG.concurrency);
+        const results = (await Promise.all(chunk.map((doc) => processSingleLead(doc)))).filter(Boolean);
 
-        try {
-          const dedupe = await checkDedupe(mobile, email, pan);
-          const now = new Date();
+        if (results.length > 0) {
+          // Batch write to MongoDB (2 DB calls instead of 2 * N)
+          await Promise.all([
+            leadsCollection.bulkWrite(results.map((r) => r.leadUpdate), { ordered: false }),
+            responseCollection.insertMany(results.map((r) => r.logDoc), { ordered: false }),
+          ]);
 
-          if (dedupe?.matched) {
-            const errorMsg = `Dedupe matched: ${JSON.stringify(dedupe.matches)}`;
-
-            await leadsCollection.updateOne(
-              { _id: doc._id },
-              {
-                $set: {
-                  moneybroStatus: 'DUPLICATE',
-                  moneybroError: errorMsg,
-                  moneybroSyncedAt: now,
-                },
-              }
-            );
-
-            await responseCollection.insertOne({
-              userId: doc._id,
-              mobile,
-              pan,
-              status: 'DUPLICATE',
-              error: errorMsg,
-              response: dedupe,
-              createdAt: now,
-            });
-
+          for (const res of results) {
             totalProcessedToday++;
-            console.log(`[${i + 1}/${pendingLeads.length}] DUPLICATE: ${mobile}`);
-            continue;
-          }
-
-          const { recordId, rawResponse, payload } = await saveLead(doc, true);
-          const syncedAt = new Date();
-
-          await leadsCollection.updateOne(
-            { _id: doc._id },
-            {
-              $set: {
-                moneybroStatus: 'PUSHED',
-                moneybroRecordId: recordId,
-                moneybroOnboardingUrl: CONFIG.utmOnboardingUrl,
-                moneybroError: null,
-                moneybroSyncedAt: syncedAt,
-              },
+            if (res.status === 'PUSHED') {
+              console.log(`[${totalProcessedToday}/${CONFIG.dailyLimit}] PUSHED: ${res.mobile} -> Record ID: ${res.recordId}`);
+            } else if (res.status === 'DUPLICATE') {
+              console.log(`[${totalProcessedToday}/${CONFIG.dailyLimit}] DUPLICATE: ${res.mobile}`);
+            } else {
+              console.error(`[${totalProcessedToday}/${CONFIG.dailyLimit}] FAILED (${res.mobile}): ${res.error}`);
             }
-          );
-
-          await responseCollection.insertOne({
-            userId: doc._id,
-            mobile,
-            pan,
-            recordId,
-            onboardingUrl: CONFIG.utmOnboardingUrl,
-            status: 'SUCCESS',
-            requestPayload: payload,
-            response: rawResponse,
-            createdAt: syncedAt,
-          });
-
-          totalProcessedToday++;
-          console.log(`[${i + 1}/${pendingLeads.length}] PUSHED: ${mobile} -> Record ID: ${recordId}`);
-
-          if (!isShuttingDown && totalProcessedToday < CONFIG.dailyLimit) {
-            await sleep(CONFIG.delayMs);
           }
-        } catch (err) {
-          const status = err.response?.status;
-          if (status === 429 || status === 503) {
-            const retryAfter = parseInt(err.response?.headers?.['retry-after'] || '10', 10);
-            console.warn(`⚠️ Rate Limit / Server Busy (${status}). Backing off for ${retryAfter}s...`);
-            await sleep(retryAfter * 1000);
-            i--;
-            continue;
-          }
+        }
 
-          const isDuplicate = String(err.message || '').toLowerCase().includes('already exists');
-          const failStatus = isDuplicate ? 'DUPLICATE' : 'FAILED';
-          const failedAt = new Date();
-
-          await leadsCollection.updateOne(
-            { _id: doc._id },
-            {
-              $set: {
-                moneybroStatus: failStatus,
-                moneybroError: err.message,
-                moneybroSyncedAt: failedAt,
-              },
-            }
-          );
-
-          await responseCollection.insertOne({
-            userId: doc._id,
-            mobile,
-            pan,
-            status: failStatus,
-            error: err.message,
-            response: err.apiResponse || err.response?.data || null,
-            createdAt: failedAt,
-          });
-
-          totalProcessedToday++;
-          console.error(
-            `[${i + 1}/${pendingLeads.length}] ${failStatus} (${mobile}): ${err.message}`
-          );
+        if (!isShuttingDown && totalProcessedToday < CONFIG.dailyLimit && CONFIG.delayMs > 0) {
+          await sleep(CONFIG.delayMs);
         }
       }
     }
