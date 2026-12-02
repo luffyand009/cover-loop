@@ -1,8 +1,6 @@
 require('dotenv').config();
 const { MongoClient } = require('mongodb');
 const axios = require('axios');
-const http = require('http');
-const https = require('https');
 const path = require('path');
 const XLSX = require('xlsx');
 
@@ -50,10 +48,9 @@ const CONFIG = {
     process.env.MONEYBRO_ONBOARDING_URL ||
     'https://web.moneybro.in/onboard/?referral_code=Covermantra_50#/login/borrower',
 
-  concurrency: Number(process.env.CONCURRENCY || 5),     // Ek saath 5 leads process hongi
-  batchSize: Number(process.env.BATCH_SIZE || 100),
-  delayMs: Number(process.env.DELAY_MS || 500),          // 15000ms se kam karke 500ms kiya
-  idleWaitMs: Number(process.env.IDLE_WAIT_MS || 15000),
+  batchSize: Number(process.env.BATCH_SIZE || 50),
+  delayMs: Number(process.env.DELAY_MS || 15000),
+  idleWaitMs: Number(process.env.IDLE_WAIT_MS || 60000),
   dailyLimit: parseInt(process.argv[2] || process.env.DAILY_LIMIT || '1000', 10),
 };
 
@@ -74,8 +71,6 @@ const apiClient = axios.create({
     'cloudbankin-tenantid': CONFIG.tenantId,
   },
   timeout: 30000,
-  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 20 }),
-  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 20 }),
 });
 
 function loadPincodesFromExcel() {
@@ -430,126 +425,8 @@ async function saveLead(lead, includeReferralCode = true) {
 
     const saveError = new Error(`Save failed (${status || 'ERR'}): ${errMsg}`);
     saveError.apiResponse = errData || err.message;
-    saveError.status = status;
-    saveError.retryAfter = err.response?.headers?.['retry-after'];
     throw saveError;
   }
-}
-
-async function processSingleLead(doc) {
-  const mobile = String(doc.mobile || doc.phone || '').replace(/\D/g, '').slice(-10);
-  const email = String(doc.email || 'support@covermantra.in').trim().toLowerCase();
-  const pan = String(doc.pan || '').trim().toUpperCase();
-
-  while (!isShuttingDown) {
-    try {
-      const dedupe = await checkDedupe(mobile, email, pan);
-      const now = new Date();
-
-      if (dedupe?.matched) {
-        const errorMsg = `Dedupe matched: ${JSON.stringify(dedupe.matches)}`;
-        return {
-          status: 'DUPLICATE',
-          mobile,
-          leadUpdate: {
-            updateOne: {
-              filter: { _id: doc._id },
-              update: {
-                $set: {
-                  moneybroStatus: 'DUPLICATE',
-                  moneybroError: errorMsg,
-                  moneybroSyncedAt: now,
-                },
-              },
-            },
-          },
-          logDoc: {
-            userId: doc._id,
-            mobile,
-            pan,
-            status: 'DUPLICATE',
-            error: errorMsg,
-            response: dedupe,
-            createdAt: now,
-          },
-        };
-      }
-
-      const { recordId, rawResponse, payload } = await saveLead(doc, true);
-      const syncedAt = new Date();
-
-      return {
-        status: 'PUSHED',
-        mobile,
-        recordId,
-        leadUpdate: {
-          updateOne: {
-            filter: { _id: doc._id },
-            update: {
-              $set: {
-                moneybroStatus: 'PUSHED',
-                moneybroRecordId: recordId,
-                moneybroOnboardingUrl: CONFIG.utmOnboardingUrl,
-                moneybroError: null,
-                moneybroSyncedAt: syncedAt,
-              },
-            },
-          },
-        },
-        logDoc: {
-          userId: doc._id,
-          mobile,
-          pan,
-          recordId,
-          onboardingUrl: CONFIG.utmOnboardingUrl,
-          status: 'SUCCESS',
-          requestPayload: payload,
-          response: rawResponse,
-          createdAt: syncedAt,
-        },
-      };
-    } catch (err) {
-      const status = err.status || err.response?.status;
-      if (status === 429 || status === 503) {
-        const retryAfter = parseInt(err.retryAfter || err.response?.headers?.['retry-after'] || '10', 10);
-        console.warn(`⚠️ Rate Limit / Server Busy (${status}) on ${mobile}. Backing off for ${retryAfter}s...`);
-        await sleep(retryAfter * 1000);
-        continue;
-      }
-
-      const isDuplicate = String(err.message || '').toLowerCase().includes('already exists');
-      const failStatus = isDuplicate ? 'DUPLICATE' : 'FAILED';
-      const failedAt = new Date();
-
-      return {
-        status: failStatus,
-        mobile,
-        error: err.message,
-        leadUpdate: {
-          updateOne: {
-            filter: { _id: doc._id },
-            update: {
-              $set: {
-                moneybroStatus: failStatus,
-                moneybroError: err.message,
-                moneybroSyncedAt: failedAt,
-              },
-            },
-          },
-        },
-        logDoc: {
-          userId: doc._id,
-          mobile,
-          pan,
-          status: failStatus,
-          error: err.message,
-          response: err.apiResponse || err.response?.data || null,
-          createdAt: failedAt,
-        },
-      };
-    }
-  }
-  return null;
 }
 
 // ==========================================
@@ -559,8 +436,8 @@ async function startWorker() {
   allowedPincodeSet = loadPincodesFromExcel();
 
   console.log('====================================================');
-  console.log('🚀 MoneyBro Lead Sync Worker Initiated (Fast Mode)');
-  console.log(`🎯 Today's Quota: ${CONFIG.dailyLimit} leads | Concurrency: ${CONFIG.concurrency}x`);
+  console.log('🚀 MoneyBro Lead Sync Worker Initiated');
+  console.log(`🎯 Today's Quota: ${CONFIG.dailyLimit} leads`);
   console.log(`💼 Filter: Salaried | Income >= ${MIN_INCOME} | Age ${MIN_AGE}-${MAX_AGE}`);
   console.log(`📄 Pincode File: ${PINCODE_EXCEL_PATH} (${allowedPincodeSet.size} active pincodes)`);
   console.log(`📂 Database: ${DB_NAME} | Leads: ${LEAD_COLLECTION} | Logs: ${RESPONSE_COLLECTION}`);
@@ -605,32 +482,120 @@ async function startWorker() {
         continue;
       }
 
-      for (let i = 0; i < pendingLeads.length; i += CONFIG.concurrency) {
+      for (let i = 0; i < pendingLeads.length; i++) {
         if (isShuttingDown || totalProcessedToday >= CONFIG.dailyLimit) break;
 
-        const chunk = pendingLeads.slice(i, i + CONFIG.concurrency);
-        const results = (await Promise.all(chunk.map((doc) => processSingleLead(doc)))).filter(Boolean);
+        const doc = pendingLeads[i];
+        const mobile = String(doc.mobile || doc.phone || '').replace(/\D/g, '').slice(-10);
+        const email = String(doc.email || 'support@covermantra.in').trim().toLowerCase();
+        const pan = String(doc.pan || '').trim().toUpperCase();
 
-        if (results.length > 0) {
-          await Promise.all([
-            leadsCollection.bulkWrite(results.map((r) => r.leadUpdate), { ordered: false }),
-            responseCollection.insertMany(results.map((r) => r.logDoc), { ordered: false }),
-          ]);
+        try {
+          const dedupe = await checkDedupe(mobile, email, pan);
+          const now = new Date();
 
-          for (const res of results) {
+          if (dedupe?.matched) {
+            const errorMsg = `Dedupe matched: ${JSON.stringify(dedupe.matches)}`;
+
+            await leadsCollection.updateOne(
+              { _id: doc._id },
+              {
+                $set: {
+                  moneybroStatus: 'DUPLICATE',
+                  moneybroError: errorMsg,
+                  moneybroSyncedAt: now,
+                },
+              }
+            );
+
+            await responseCollection.insertOne({
+              userId: doc._id,
+              mobile,
+              pan,
+              status: 'DUPLICATE',
+              error: errorMsg,
+              response: dedupe,
+              createdAt: now,
+            });
+
             totalProcessedToday++;
-            if (res.status === 'PUSHED') {
-              console.log(`[${totalProcessedToday}/${CONFIG.dailyLimit}] PUSHED: ${res.mobile} -> Record ID: ${res.recordId}`);
-            } else if (res.status === 'DUPLICATE') {
-              console.log(`[${totalProcessedToday}/${CONFIG.dailyLimit}] DUPLICATE: ${res.mobile}`);
-            } else {
-              console.error(`[${totalProcessedToday}/${CONFIG.dailyLimit}] FAILED (${res.mobile}): ${res.error}`);
-            }
+            console.log(`[${i + 1}/${pendingLeads.length}] DUPLICATE: ${mobile}`);
+            continue;
           }
-        }
 
-        if (!isShuttingDown && totalProcessedToday < CONFIG.dailyLimit && CONFIG.delayMs > 0) {
-          await sleep(CONFIG.delayMs);
+          const { recordId, rawResponse, payload } = await saveLead(doc, true);
+          const syncedAt = new Date();
+
+          await leadsCollection.updateOne(
+            { _id: doc._id },
+            {
+              $set: {
+                moneybroStatus: 'PUSHED',
+                moneybroRecordId: recordId,
+                moneybroOnboardingUrl: CONFIG.utmOnboardingUrl,
+                moneybroError: null,
+                moneybroSyncedAt: syncedAt,
+              },
+            }
+          );
+
+          await responseCollection.insertOne({
+            userId: doc._id,
+            mobile,
+            pan,
+            recordId,
+            onboardingUrl: CONFIG.utmOnboardingUrl,
+            status: 'SUCCESS',
+            requestPayload: payload,
+            response: rawResponse,
+            createdAt: syncedAt,
+          });
+
+          totalProcessedToday++;
+          console.log(`[${i + 1}/${pendingLeads.length}] PUSHED: ${mobile} -> Record ID: ${recordId}`);
+
+          if (!isShuttingDown && totalProcessedToday < CONFIG.dailyLimit) {
+            await sleep(CONFIG.delayMs);
+          }
+        } catch (err) {
+          const status = err.response?.status;
+          if (status === 429 || status === 503) {
+            const retryAfter = parseInt(err.response?.headers?.['retry-after'] || '10', 10);
+            console.warn(`⚠️ Rate Limit / Server Busy (${status}). Backing off for ${retryAfter}s...`);
+            await sleep(retryAfter * 1000);
+            i--;
+            continue;
+          }
+
+          const isDuplicate = String(err.message || '').toLowerCase().includes('already exists');
+          const failStatus = isDuplicate ? 'DUPLICATE' : 'FAILED';
+          const failedAt = new Date();
+
+          await leadsCollection.updateOne(
+            { _id: doc._id },
+            {
+              $set: {
+                moneybroStatus: failStatus,
+                moneybroError: err.message,
+                moneybroSyncedAt: failedAt,
+              },
+            }
+          );
+
+          await responseCollection.insertOne({
+            userId: doc._id,
+            mobile,
+            pan,
+            status: failStatus,
+            error: err.message,
+            response: err.apiResponse || err.response?.data || null,
+            createdAt: failedAt,
+          });
+
+          totalProcessedToday++;
+          console.error(
+            `[${i + 1}/${pendingLeads.length}] ${failStatus} (${mobile}): ${err.message}`
+          );
         }
       }
     }
