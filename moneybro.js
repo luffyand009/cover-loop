@@ -24,8 +24,11 @@ const PINCODE_EXCEL_PATH =
 const PINCODE_SHEET_NAME = process.env.PINCODE_SHEET_NAME || '';
 const PINCODE_COLUMN_NAME = process.env.PINCODE_COLUMN_NAME || 'pincode';
 
-// Fallback Pincode List
-const ALLOWED_PINCODES = [];
+// Fallback Pincode List (agar Excel file na ho ya khali ho)
+const ALLOWED_PINCODES = [
+  // '110001',
+  // '831004',
+];
 
 // Eligibility Filters
 const MIN_INCOME = Number(process.env.MIN_INCOME || 20000);
@@ -47,19 +50,17 @@ const CONFIG = {
     process.env.MONEYBRO_ONBOARDING_URL ||
     'https://web.moneybro.in/onboard/?referral_code=Covermantra_50#/login/borrower',
 
-  // SPEED SETTINGS
-  concurrency: Number(process.env.CONCURRENCY || 5),     // Parallel requests at once
-  batchSize: Number(process.env.BATCH_SIZE || 100),      // DB fetch batch size
-  delayMs: Number(process.env.DELAY_MS || 500),          // Reduced from 15000ms to 500ms
-  idleWaitMs: Number(process.env.IDLE_WAIT_MS || 15000), // Reduced idle poll wait
+  concurrency: Number(process.env.CONCURRENCY || 5),     // Ek saath 5 leads process hongi
+  batchSize: Number(process.env.BATCH_SIZE || 100),
+  delayMs: Number(process.env.DELAY_MS || 500),          // 15000ms se kam karke 500ms kiya
+  idleWaitMs: Number(process.env.IDLE_WAIT_MS || 15000),
   dailyLimit: parseInt(process.argv[2] || process.env.DAILY_LIMIT || '1000', 10),
 };
 
 // ==========================================
-// 2. CLIENT & AUTH STATE (WITH KEEP-ALIVE)
+// 2. CLIENT & AUTH STATE
 // ==========================================
 let authToken = null;
-let loginPromise = null;
 let cachedFormMeta = null;
 let isShuttingDown = false;
 let allowedPincodeSet = new Set();
@@ -73,9 +74,8 @@ const apiClient = axios.create({
     'cloudbankin-tenantid': CONFIG.tenantId,
   },
   timeout: 30000,
-  // Reuse TCP/SSL sockets across parallel requests
-  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 25 }),
-  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 25 }),
+  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 20 }),
+  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 20 }),
 });
 
 function loadPincodesFromExcel() {
@@ -92,14 +92,19 @@ function loadPincodesFromExcel() {
 
       for (const row of rows) {
         let rawPin = '';
+
+        // Exact or case-insensitive column match
         for (const [key, val] of Object.entries(row)) {
           if (String(key).trim().toLowerCase() === targetColLower) {
             rawPin = val;
             break;
           }
         }
+
+        // Agar column name match na ho to pehli column ki value le lo
         if (!rawPin) {
-          rawPin = Object.values(row)[0];
+          const firstVal = Object.values(row)[0];
+          rawPin = firstVal;
         }
 
         const cleaned = String(rawPin || '').replace(/\D/g, '').trim();
@@ -234,34 +239,22 @@ function buildPendingQuery() {
   return { $and: conditions };
 }
 
-// Mutex-protected login so parallel requests don't fire multiple /login calls on 401
-async function login(force = false) {
-  if (authToken && !force) return authToken;
-  if (loginPromise) return loginPromise;
+async function login() {
+  const res = await apiClient.post('/authentication/login', {
+    username: CONFIG.username,
+    password: CONFIG.password,
+    recaptcha_token: '',
+  });
 
-  loginPromise = (async () => {
-    try {
-      const res = await apiClient.post('/authentication/login', {
-        username: CONFIG.username,
-        password: CONFIG.password,
-        recaptcha_token: '',
-      });
+  const data = res.data || {};
+  if (!data.authenticated || !data.base64EncodedAuthenticationKey) {
+    throw new Error(`Authentication rejected: ${JSON.stringify(data)}`);
+  }
 
-      const data = res.data || {};
-      if (!data.authenticated || !data.base64EncodedAuthenticationKey) {
-        throw new Error(`Authentication rejected: ${JSON.stringify(data)}`);
-      }
-
-      authToken = data.base64EncodedAuthenticationKey;
-      apiClient.defaults.headers.common.Authorization = `Basic ${authToken}`;
-      console.log(`[AUTH] Logged in (userId: ${data.userId}, staffId: ${data.staffId})`);
-      return authToken;
-    } finally {
-      loginPromise = null;
-    }
-  })();
-
-  return loginPromise;
+  authToken = data.base64EncodedAuthenticationKey;
+  apiClient.defaults.headers.common.Authorization = `Basic ${authToken}`;
+  console.log(`[AUTH] Logged in (userId: ${data.userId}, staffId: ${data.staffId})`);
+  return authToken;
 }
 
 async function apiRequest(config, retry = true) {
@@ -272,7 +265,7 @@ async function apiRequest(config, retry = true) {
   } catch (err) {
     if (err.response?.status === 401 && retry) {
       console.warn('[AUTH] Token expired (401). Re-logging in...');
-      await login(true);
+      await login();
       return apiRequest(config, false);
     }
     throw err;
@@ -443,7 +436,6 @@ async function saveLead(lead, includeReferralCode = true) {
   }
 }
 
-// Process a single lead (Dedupe + Save) with automatic rate-limit retry
 async function processSingleLead(doc) {
   const mobile = String(doc.mobile || doc.phone || '').replace(/\D/g, '').slice(-10);
   const email = String(doc.email || 'support@covermantra.in').trim().toLowerCase();
@@ -519,8 +511,8 @@ async function processSingleLead(doc) {
     } catch (err) {
       const status = err.status || err.response?.status;
       if (status === 429 || status === 503) {
-        const retryAfter = parseInt(err.retryAfter || err.response?.headers?.['retry-after'] || '5', 10);
-        console.warn(`⚠️ Rate Limit / Server Busy (${status}) on ${mobile}. Backing off ${retryAfter}s...`);
+        const retryAfter = parseInt(err.retryAfter || err.response?.headers?.['retry-after'] || '10', 10);
+        console.warn(`⚠️ Rate Limit / Server Busy (${status}) on ${mobile}. Backing off for ${retryAfter}s...`);
         await sleep(retryAfter * 1000);
         continue;
       }
@@ -567,7 +559,7 @@ async function startWorker() {
   allowedPincodeSet = loadPincodesFromExcel();
 
   console.log('====================================================');
-  console.log('🚀 MoneyBro High-Speed Lead Sync Worker Initiated');
+  console.log('🚀 MoneyBro Lead Sync Worker Initiated (Fast Mode)');
   console.log(`🎯 Today's Quota: ${CONFIG.dailyLimit} leads | Concurrency: ${CONFIG.concurrency}x`);
   console.log(`💼 Filter: Salaried | Income >= ${MIN_INCOME} | Age ${MIN_AGE}-${MAX_AGE}`);
   console.log(`📄 Pincode File: ${PINCODE_EXCEL_PATH} (${allowedPincodeSet.size} active pincodes)`);
@@ -607,13 +599,12 @@ async function startWorker() {
 
       if (!pendingLeads || pendingLeads.length === 0) {
         console.log(
-          `[LOOP] Koi eligible pending lead nahi bachi. ${CONFIG.idleWaitMs / 1000}s baad check karega...`
+          `[LOOP] Koi eligible pending lead nahi bachi (Salaried, Income >= ${MIN_INCOME}, Age ${MIN_AGE}-${MAX_AGE}). ${CONFIG.idleWaitMs / 1000}s baad check karega...`
         );
         await sleep(CONFIG.idleWaitMs);
         continue;
       }
 
-      // Process in parallel chunks of CONFIG.concurrency
       for (let i = 0; i < pendingLeads.length; i += CONFIG.concurrency) {
         if (isShuttingDown || totalProcessedToday >= CONFIG.dailyLimit) break;
 
@@ -621,7 +612,6 @@ async function startWorker() {
         const results = (await Promise.all(chunk.map((doc) => processSingleLead(doc)))).filter(Boolean);
 
         if (results.length > 0) {
-          // Batch write to MongoDB (2 DB calls instead of 2 * N)
           await Promise.all([
             leadsCollection.bulkWrite(results.map((r) => r.leadUpdate), { ordered: false }),
             responseCollection.insertMany(results.map((r) => r.logDoc), { ordered: false }),
