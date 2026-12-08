@@ -1,4 +1,5 @@
 require('dotenv').config();
+const fs = require('fs');
 const { MongoClient } = require('mongodb');
 const axios = require('axios');
 const http = require('http');
@@ -7,7 +8,7 @@ const path = require('path');
 const XLSX = require('xlsx');
 
 // ==========================================
-// 1. CONFIGURATION & CONSTANTS (V4 PROD + PINCODE)
+// 1. CONFIGURATION & CONSTANTS (V4.1 PROD + STRICT PINCODE)
 // ==========================================
 const MONGO_URI =
   process.env.MONGO_URI_COVER ||
@@ -18,13 +19,14 @@ const LEAD_COLLECTION = process.env.LEAD_COLLECTION || 'keshvadb';
 const RESPONSE_COLLECTION =
   process.env.MONEYBRO_RESPONSE_COLLECTION || 'moneybro_responses';
 
-// Excel / XLS Pincode File Config
-const PINCODE_EXCEL_PATH =
-  process.env.PINCODE_EXCEL_PATH || path.join(__dirname, 'moneybro.xlsx');
+// Excel / XLS / CSV Pincode File Config
+const PINCODE_EXCEL_PATH = process.env.PINCODE_EXCEL_PATH || '';
 const PINCODE_SHEET_NAME = process.env.PINCODE_SHEET_NAME || '';
 const PINCODE_COLUMN_NAME = process.env.PINCODE_COLUMN_NAME || 'pincode';
+// True by default: stops worker if Excel file is missing/empty so unfiltered leads aren't pushed accidentally
+const REQUIRE_PINCODE_FILE = process.env.REQUIRE_PINCODE_FILE !== 'false';
 
-// Fallback Pincode List (agar Excel file na ho ya khali ho)
+// Fallback Pincode List (used only if Excel is missing & REQUIRE_PINCODE_FILE=false)
 const ALLOWED_PINCODES = [
   // '110001',
   // '831004',
@@ -67,6 +69,7 @@ let cachedFormMeta = null;
 let useReferralCode = Boolean(CONFIG.referralCode);
 let isShuttingDown = false;
 let allowedPincodeSet = new Set();
+let resolvedPincodePath = null;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -82,11 +85,33 @@ const apiClient = axios.create({
   httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 20 }),
 });
 
+function resolvePincodeFilePath() {
+  const candidates = [
+    PINCODE_EXCEL_PATH,
+    path.join(__dirname, 'moneybro.xlsx'),
+    path.join(__dirname, 'moneybro.xls'),
+    path.join(__dirname, 'moneybro.csv'),
+    path.join(process.cwd(), 'moneybro.xlsx'),
+  ].filter(Boolean);
+
+  for (const filePath of candidates) {
+    if (fs.existsSync(filePath)) {
+      return filePath;
+    }
+  }
+  return candidates[0];
+}
+
 function loadPincodesFromExcel() {
   const pincodes = new Set();
+  resolvedPincodePath = resolvePincodeFilePath();
 
   try {
-    const workbook = XLSX.readFile(PINCODE_EXCEL_PATH);
+    if (!fs.existsSync(resolvedPincodePath)) {
+      throw new Error(`File not found at ${resolvedPincodePath}`);
+    }
+
+    const workbook = XLSX.readFile(resolvedPincodePath);
     const sheetName = PINCODE_SHEET_NAME || workbook.SheetNames[0];
     const sheet = workbook.Sheets[sheetName];
 
@@ -105,10 +130,9 @@ function loadPincodesFromExcel() {
           }
         }
 
-        // Agar column name match na ho to pehli column ki value le lo
-        if (!rawPin) {
-          const firstVal = Object.values(row)[0];
-          rawPin = firstVal;
+        // Fallback to first column value if header name doesn't match
+        if (rawPin === '' || rawPin === null || rawPin === undefined) {
+          rawPin = Object.values(row)[0];
         }
 
         const cleaned = String(rawPin || '').replace(/\D/g, '').trim();
@@ -119,11 +143,13 @@ function loadPincodesFromExcel() {
     }
 
     if (pincodes.size > 0) {
-      console.log(`📍 Loaded ${pincodes.size} pincodes from Excel: ${PINCODE_EXCEL_PATH}`);
+      console.log(`📍 Loaded ${pincodes.size} pincodes from: ${resolvedPincodePath}`);
       return pincodes;
     }
+
+    throw new Error(`No valid 6-digit pincodes found inside ${resolvedPincodePath}`);
   } catch (err) {
-    console.warn(`⚠️ Could not read Excel pincodes (${PINCODE_EXCEL_PATH}): ${err.message}`);
+    console.warn(`⚠️ Pincode File Warning: ${err.message}`);
   }
 
   for (const p of ALLOWED_PINCODES) {
@@ -135,10 +161,16 @@ function loadPincodesFromExcel() {
 
   if (pincodes.size > 0) {
     console.log(`📍 Using ${pincodes.size} fallback pincodes from ALLOWED_PINCODES.`);
-  } else {
-    console.log('📍 No pincode filter active (ALL pincodes allowed).');
+    return pincodes;
   }
 
+  if (REQUIRE_PINCODE_FILE) {
+    throw new Error(
+      `[ABORTED] Pincode file missing or empty (${resolvedPincodePath}). Upload moneybro.xlsx to ${__dirname} or set REQUIRE_PINCODE_FILE=false in .env to run without pincode filtering.`
+    );
+  }
+
+  console.log('📍 No pincode filter active (ALL pincodes allowed).');
   return pincodes;
 }
 
@@ -245,9 +277,12 @@ function buildPendingQuery() {
     },
   ];
 
+  // Matches both string ("110001") and numeric (110001) pincode values in MongoDB
   if (allowedPincodeSet.size > 0) {
+    const strPins = Array.from(allowedPincodeSet);
+    const numPins = strPins.map((p) => Number(p));
     conditions.push({
-      pincode: { $in: Array.from(allowedPincodeSet) },
+      pincode: { $in: [...strPins, ...numPins] },
     });
   }
 
@@ -451,7 +486,7 @@ async function saveLead(lead, mobile, email, pan) {
   const pincodeId = resolveDropdownId(
     dropdownLookup,
     pincodeFieldId,
-    lead.pincode,
+    String(lead.pincode || '').trim(),
     districtId ? Number(districtId) : null
   );
 
@@ -657,20 +692,20 @@ async function processSingleLead(doc) {
 // 4. MAIN WORKER LOOP
 // ==========================================
 async function startWorker() {
-  allowedPincodeSet = loadPincodesFromExcel();
-
-  console.log('====================================================');
-  console.log('🚀 MoneyBro Lead Sync Worker Initiated (V4 Prod + Pincode)');
-  console.log(`🎯 Today's Quota: ${CONFIG.dailyLimit} leads | Concurrency: ${CONFIG.concurrency}x | Delay: ${CONFIG.delayMs}ms`);
-  console.log(`💼 Filter: Salaried | Income >= ${MIN_INCOME} | Age ${MIN_AGE}-${MAX_AGE} (Missing DOB -> 1995-01-01)`);
-  console.log(`📄 Pincode File: ${PINCODE_EXCEL_PATH} (${allowedPincodeSet.size} active pincodes)`);
-  console.log(`📂 Database: ${DB_NAME} | Leads: ${LEAD_COLLECTION} | Logs: ${RESPONSE_COLLECTION}`);
-  console.log('====================================================\n');
-
   const client = new MongoClient(MONGO_URI);
   let totalProcessedToday = 0;
 
   try {
+    allowedPincodeSet = loadPincodesFromExcel();
+
+    console.log('====================================================');
+    console.log('🚀 MoneyBro Lead Sync Worker Initiated (V4.1 Prod + Pincode)');
+    console.log(`🎯 Today's Quota: ${CONFIG.dailyLimit} leads | Concurrency: ${CONFIG.concurrency}x | Delay: ${CONFIG.delayMs}ms`);
+    console.log(`💼 Filter: Salaried | Income >= ${MIN_INCOME} | Age ${MIN_AGE}-${MAX_AGE} (Missing DOB -> 1995-01-01)`);
+    console.log(`📄 Pincode File: ${resolvedPincodePath} (${allowedPincodeSet.size} active pincodes)`);
+    console.log(`📂 Database: ${DB_NAME} | Leads: ${LEAD_COLLECTION} | Logs: ${RESPONSE_COLLECTION}`);
+    console.log('====================================================\n');
+
     await client.connect();
     console.log('✅ Connected to MongoDB.\n');
 
@@ -769,7 +804,7 @@ async function startWorker() {
 
     console.log(`\n🎉 Finished! Total ${totalProcessedToday} leads processed.`);
   } catch (err) {
-    console.error('💥 Fatal Worker Error:', err);
+    console.error('💥 Fatal Worker Error:', err.message || err);
     process.exitCode = 1;
   } finally {
     await client.close();
