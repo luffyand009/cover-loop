@@ -88,9 +88,13 @@ const apiClient = axios.create({
 function resolvePincodeFilePath() {
   const candidates = [
     PINCODE_EXCEL_PATH,
+    path.join(__dirname, 'xlsx', 'moneybro.xlsx'),
+    path.join(__dirname, 'xlsx', 'moneybro.xls'),
+    path.join(__dirname, 'xlsx', 'moneybro.csv'),
     path.join(__dirname, 'moneybro.xlsx'),
     path.join(__dirname, 'moneybro.xls'),
     path.join(__dirname, 'moneybro.csv'),
+    path.join(process.cwd(), 'xlsx', 'moneybro.xlsx'),
     path.join(process.cwd(), 'moneybro.xlsx'),
   ].filter(Boolean);
 
@@ -166,7 +170,7 @@ function loadPincodesFromExcel() {
 
   if (REQUIRE_PINCODE_FILE) {
     throw new Error(
-      `[ABORTED] Pincode file missing or empty (${resolvedPincodePath}). Upload moneybro.xlsx to ${__dirname} or set REQUIRE_PINCODE_FILE=false in .env to run without pincode filtering.`
+      `[ABORTED] Pincode file missing or empty (${resolvedPincodePath}). Upload moneybro.xlsx to ${path.join(__dirname, 'xlsx')} or set REQUIRE_PINCODE_FILE=false in .env to run without pincode filtering.`
     );
   }
 
