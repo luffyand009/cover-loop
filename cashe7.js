@@ -1,5 +1,7 @@
 const { MongoClient } = require("mongodb");
 const axios = require("axios");
+const http = require("http");
+const https = require("https");
 const path = require("path");
 const XLSX = require("xlsx");
 const crypto = require("crypto");
@@ -9,8 +11,8 @@ require("dotenv").config();
 const MONGO_URI = process.env.MONGO_URI_COVER;
 
 const DB_NAME = "coverloop";
-const LEAD_COLLECTION = "payme4"; // Jaha se data uthega
-const RESPONSE_COLLECTION = "cashe_responses4"; // Jaha response save hoga
+const LEAD_COLLECTION = "payme4";
+const RESPONSE_COLLECTION = "cashe_responses4";
 const LENDER_NAME = "cashe";
 
 // CASHe API URLs & Credentials
@@ -22,6 +24,22 @@ const PARTNER_NAME = "Covermantra_API";
 const SECRET_KEY = "wEz\\b2/gOp5R%tD8";
 
 const PINCODE_FILE_PATH = path.join(__dirname, "xlsx", "creditnow.xlsx");
+
+// --- SPEED & SAFETY TUNING ---
+const CONCURRENCY_LIMIT = 4; // 4 parallel workers (6 ya 8 tab karein jab error na aaye)
+const DELAY_MS = 300;        // Har lead ke baad chhota gap (API burst control ke liye)
+const REQUEST_TIMEOUT = 25000;
+const MAX_RETRIES = 2;
+
+const axiosClient = axios.create({
+  timeout: REQUEST_TIMEOUT,
+  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 20 }),
+  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 20 }),
+});
+
+let currentActiveRequests = 0;
+let totalFetched = 0;
+let totalProcessed = 0;
 
 function loadValidPincodes() {
   try {
@@ -54,13 +72,6 @@ function loadValidPincodes() {
 }
 
 const allowedPincodes = loadValidPincodes();
-
-// 🐢 Slow & Single-Loop Settings
-const CONCURRENCY_LIMIT = 1; // Sirf 1 lead ek time par
-const DELAY_MS = 1000;       // Har lead ke baad 1 second (1000ms) ka gap
-const REQUEST_TIMEOUT = 30000;
-
-let currentActiveRequests = 0;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -118,7 +129,6 @@ function formatGenderCashe(genderStr) {
   return "Male";
 }
 
-// 🛑 API hit hone se pehle validation check (Pincode & Required Fields)
 function shouldSkip(lead) {
   const required = ["phone", "pincode"];
   for (const field of required) {
@@ -133,11 +143,34 @@ function shouldSkip(lead) {
   return false;
 }
 
-// CASHe API Workflow Controller (Duplicate Check -> Create Customer)
+async function postWithRetry(url, payload, retries = MAX_RETRIES) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await axiosClient.post(url, payload, {
+        headers: getHeaders(payload),
+      });
+    } catch (err) {
+      const status = err.response?.status;
+      const isRetryable =
+        attempt < retries &&
+        (!err.response || status === 429 || status === 502 || status === 503 || status === 504);
+
+      if (!isRetryable) {
+        throw err;
+      }
+
+      attempt++;
+      const backoffMs = status === 429 ? 1500 * attempt : 600 * attempt;
+      await sleep(backoffMs);
+    }
+  }
+}
+
 async function processLead(item, leadCol, responseCol) {
   currentActiveRequests++;
   const mobile = item.phone || item.mobile || item.contact || "";
-  log("INFO", `🟢 [START] Lead: ${mobile} | Active Requests: ${currentActiveRequests}`);
+  log("INFO", `🟢 [START] Lead: ${mobile} | Active: ${currentActiveRequests}`);
 
   const skipReason = shouldSkip(item);
   if (skipReason) {
@@ -149,7 +182,6 @@ async function processLead(item, leadCol, responseCol) {
       );
     }
     currentActiveRequests--;
-    log("INFO", `🔴 [END-SKIPPED] Lead: ${mobile} | Active Requests: ${currentActiveRequests}`);
     return false;
   }
 
@@ -163,19 +195,12 @@ async function processLead(item, leadCol, responseCol) {
       email_id: String(email),
     };
 
-    const duplicateRes = await axios.post(DUPLICATE_CHECK_URL, duplicatePayload, {
-      headers: getHeaders(duplicatePayload),
-      timeout: REQUEST_TIMEOUT,
-    });
-
+    const duplicateRes = await postWithRetry(DUPLICATE_CHECK_URL, duplicatePayload);
     const duplicateData = duplicateRes.data || {};
     const canProceed = duplicateData?.duplicateStatusCode === 1;
-
     const casheResponseObj = { DuplicateCheck: duplicateData };
 
     if (!canProceed) {
-      log("WARN", `Lead not eligible or duplicate status code for ${mobile}`);
-
       await responseCol.insertOne({
         phone: mobile,
         name: item.name || "",
@@ -189,8 +214,9 @@ async function processLead(item, leadCol, responseCol) {
         { _id: item._id },
         { $addToSet: { processed: `${LENDER_NAME}: NOT_ELIGIBLE` } }
       );
+
       currentActiveRequests--;
-      log("INFO", `🔴 [END-NOT_ELIGIBLE] Lead: ${mobile} | Active Requests: ${currentActiveRequests}`);
+      log("INFO", `🔴 [END-NOT_ELIGIBLE] Lead: ${mobile} | Active: ${currentActiveRequests}`);
       return false;
     }
 
@@ -198,9 +224,7 @@ async function processLead(item, leadCol, responseCol) {
     const { firstName, lastName } = parseName(item.name);
     const formattedDob = formatDOBCasheDDMMYYYY(item.dob);
     const loanAmt = String(item.loanAmount || 50000);
-
-    // Fallback 12-digit string agar database mein aadhaar nahi hai
-    const userAadhaar = String(item.aadhaar || "123456789012");
+    const userAadhaar = String(item.aadhaar || "[Aadhaar Redacted]");
 
     const createPayload = {
       partner_name: PARTNER_NAME,
@@ -287,11 +311,7 @@ async function processLead(item, leadCol, responseCol) {
       },
     };
 
-    const createRes = await axios.post(CREATE_CUSTOMER_URL, createPayload, {
-      headers: getHeaders(createPayload),
-      timeout: REQUEST_TIMEOUT,
-    });
-
+    const createRes = await postWithRetry(CREATE_CUSTOMER_URL, createPayload);
     const createData = createRes.data || {};
     casheResponseObj.CreateCustomer = createData;
 
@@ -310,7 +330,7 @@ async function processLead(item, leadCol, responseCol) {
     );
 
     currentActiveRequests--;
-    log("INFO", `🔴 [END-SUCCESS] Lead: ${mobile} | Active Requests: ${currentActiveRequests}`);
+    log("INFO", `🔴 [END-SUCCESS] Lead: ${mobile} | Active: ${currentActiveRequests}`);
     return true;
   } catch (err) {
     const errData = err.response?.data || err.message;
@@ -329,9 +349,44 @@ async function processLead(item, leadCol, responseCol) {
       { _id: item._id },
       { $addToSet: { processed: `${LENDER_NAME}: ERROR` } }
     );
+
     currentActiveRequests--;
-    log("INFO", `🔴 [END-ERROR] Lead: ${mobile} | Active Requests: ${currentActiveRequests}`);
+    log("INFO", `🔴 [END-ERROR] Lead: ${mobile} | Active: ${currentActiveRequests}`);
     return false;
+  }
+}
+
+async function workerLoop(workerId, leadCol, responseCol) {
+  const query = {
+    $or: [
+      { processed: { $exists: false } },
+      { processed: { $not: { $regex: new RegExp(LENDER_NAME, "i") } } },
+    ],
+  };
+
+  const lockUpdate = {
+    $addToSet: { processed: `${LENDER_NAME}: IN_PROGRESS` },
+  };
+
+  while (true) {
+    const lead = await leadCol.findOneAndUpdate(query, lockUpdate, {
+      returnDocument: "after",
+    });
+
+    if (!lead) {
+      log("INFO", `✅ Worker #${workerId}: Queue empty, exiting.`);
+      break;
+    }
+
+    totalFetched++;
+    const success = await processLead(lead, leadCol, responseCol);
+    if (success) {
+      totalProcessed++;
+    }
+
+    if (DELAY_MS > 0) {
+      await sleep(DELAY_MS);
+    }
   }
 }
 
@@ -346,39 +401,26 @@ async function main() {
     return;
   }
 
-  const client = new MongoClient(MONGO_URI);
+  const client = new MongoClient(MONGO_URI, { maxPoolSize: CONCURRENCY_LIMIT * 3 });
   try {
     await client.connect();
-    log("INFO", `✅ MongoDB Connected Successfully | Mode: Sequential (1 loop, delay ${DELAY_MS}ms)`);
+    log("INFO", `✅ MongoDB Connected | Workers: ${CONCURRENCY_LIMIT} | Delay: ${DELAY_MS}ms`);
+
     const db = client.db(DB_NAME);
     const leadCol = db.collection(LEAD_COLLECTION);
     const responseCol = db.collection(RESPONSE_COLLECTION);
 
-    const query = {
-      $or: [
-        { processed: { $exists: false } },
-        { processed: { $not: { $regex: new RegExp(LENDER_NAME, "i") } } },
-      ],
-    };
+    // Ensure index on `processed` speeds up queue queries on large collections
+    await leadCol.createIndex({ processed: 1 }).catch(() => {});
 
-    const cursor = leadCol.find(query);
-    let total = 0;
-    let processed = 0;
-
-    // Sirf ek hi loop: ek-ek lead aayegi aur complete hone ke baad agli chalegi
-    for await (const lead of cursor) {
-      total++;
-      const success = await processLead(lead, leadCol, responseCol);
-      if (success) {
-        processed++;
-      }
-
-      if (DELAY_MS > 0) {
-        await sleep(DELAY_MS);
-      }
+    const workers = [];
+    for (let i = 1; i <= CONCURRENCY_LIMIT; i++) {
+      workers.push(workerLoop(i, leadCol, responseCol));
     }
 
-    log("INFO", `----- SUMMARY -----\nTOTAL FETCHED: ${total}\nPROCESSED: ${processed}`);
+    await Promise.all(workers);
+
+    log("INFO", `----- SUMMARY -----\nTOTAL FETCHED: ${totalFetched}\nPROCESSED: ${totalProcessed}`);
     await client.close();
   } catch (err) {
     log("ERROR", `Fatal error: ${err.message}`);
