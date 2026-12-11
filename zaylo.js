@@ -8,10 +8,8 @@ const { MongoClient } = require("mongodb");
 // ==========================================
 // 1. ZAYLO LOAN & MONGODB CONFIGURATION
 // ==========================================
-const DEFAULT_MONGO_URI =
-  "mongodb://coverloopAdmin:coverloops_runbasedvisahl@72.61.241.6:27017/coverloop?authSource=coverloop";
 const MONGO_URI =
-  process.env.MONGO_URI_COVER || process.env.MONGO_URI || DEFAULT_MONGO_URI;
+  process.env.MONGO_URI_COVER || process.env.MONGO_URI || "";
 const DB_NAME = process.env.DB_NAME || "coverloop";
 const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "keshvadb";
 const RESPONSE_COLLECTION =
@@ -25,8 +23,11 @@ const PINCODE_COLUMN_NAME = process.env.PINCODE_COLUMN_NAME || "pincode";
 const MIN_AGE = Number(process.env.ZAYLO_MIN_AGE || 22);
 const MAX_AGE = Number(process.env.ZAYLO_MAX_AGE || 55);
 const MIN_SALARY = Number(process.env.ZAYLO_MIN_SALARY || 35000);
+const STRICT_SALARIED_ONLY = true;
+
 const BATCH_LIMIT = Number(process.env.BATCH_SIZE || 50);
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 60000);
+const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 15000);
 const DAILY_LIMIT = parseInt(
   process.argv[2] || process.env.DAILY_LIMIT || "1000",
   10
@@ -37,12 +38,8 @@ const CONFIG = {
   BASE_URL:
     process.env.ZAYLO_BASE_URL ||
     "https://backend.zayloloan.com/api/third-party/loan-aggregator",
-  API_KEY:
-    process.env.ZAYLO_API_KEY ||
-    "rlwjw5c7s8qqvhwu5swi1pmqwmtblmuas7knsp4tnur8jlb837gqcyv15i",
-  ENCRYPTION_KEY:
-    process.env.ZAYLO_ENCRYPTION_KEY ||
-    "jvvqQiXgmQo7IlyK8juRgQ64nWftsl8K8XqUrCxils-L6hKXRwBXo0IVv-fvDQC2",
+  API_KEY: process.env.ZAYLO_API_KEY || "",
+  ENCRYPTION_KEY: process.env.ZAYLO_ENCRYPTION_KEY || "",
   DEFAULT_CONSENT_IP: process.env.ZAYLO_DEFAULT_CONSENT_IP || "72.60.205.182",
   DELAY_BETWEEN_LEADS_MS: Number(process.env.DELAY_BETWEEN_LEADS_MS || 1500),
   LOG_FILE: process.env.ZAYLO_LOG_FILE || "./zaylo_loop_results.jsonl",
@@ -51,6 +48,19 @@ const CONFIG = {
 let isShuttingDown = false;
 let allowedPincodeSet = new Set();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function validateEnvConfig() {
+  const missing = [];
+  if (!MONGO_URI) missing.push("MONGO_URI_COVER / MONGO_URI");
+  if (!CONFIG.API_KEY) missing.push("ZAYLO_API_KEY");
+  if (!CONFIG.ENCRYPTION_KEY) missing.push("ZAYLO_ENCRYPTION_KEY");
+
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing required environment variables in .env: ${missing.join(", ")}`
+    );
+  }
+}
 
 // ==========================================
 // 2. LOAD PINCODES FROM EXCEL / XLS
@@ -147,6 +157,7 @@ async function postEncrypted(endpoint, payload) {
       "x-api-key": CONFIG.API_KEY,
     },
     body: JSON.stringify({ data: encryptedData }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   const rawJson = await response.json();
@@ -220,6 +231,20 @@ function extractFullName(raw) {
   return [first, last].filter(Boolean).join(" ").trim();
 }
 
+function resolveEmploymentType(raw) {
+  const empRaw = String(
+    raw.employment_type || raw.employmentType || raw.employment || ""
+  )
+    .trim()
+    .toUpperCase();
+
+  if (!empRaw) return "MISSING";
+  if (/^(SALARIED|SALARIAT|SAL)/.test(empRaw) || empRaw.includes("SALARIED")) {
+    return "SALARIED";
+  }
+  return empRaw;
+}
+
 function normalizeAndValidateLead(raw) {
   const nameParts = extractFullName(raw).split(/\s+/).filter(Boolean);
   const first_name = String(
@@ -252,10 +277,7 @@ function normalizeAndValidateLead(raw) {
     ).replace(/[^0-9.]/g, "")
   );
 
-  const empRaw = String(
-    raw.employment_type || raw.employmentType || raw.employment || "SALARIED"
-  ).toUpperCase();
-  const employment_type = empRaw.includes("SELF") ? "SELF_EMPLOYED" : "SALARIED";
+  const employment_type = resolveEmploymentType(raw);
 
   const modeRaw = String(
     raw.salary_mode || raw.salaryMode || "BANK"
@@ -268,6 +290,11 @@ function normalizeAndValidateLead(raw) {
 
   if (!first_name || !last_name)
     return { valid: false, reason: "Missing first/last name" };
+  if (STRICT_SALARIED_ONLY && employment_type !== "SALARIED")
+    return {
+      valid: false,
+      reason: `Only SALARIED allowed (found: ${employment_type})`,
+    };
   if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan))
     return { valid: false, reason: `Invalid PAN: ${pan}` };
   if (!/^[6-9]\d{9}$/.test(mobile))
@@ -358,6 +385,13 @@ function buildPendingQuery() {
         ],
       },
     },
+    {
+      $or: [
+        { employment_type: /^salar/i },
+        { employmentType: /^salar/i },
+        { employment: /^salar/i },
+      ],
+    },
   ];
 
   if (allowedPincodeSet.size > 0) {
@@ -384,8 +418,8 @@ async function processSingleLead(rawLead) {
   const validation = normalizeAndValidateLead(rawLead);
   if (!validation.valid) {
     return {
-      mobile: rawLead.mobile || rawLead.phone,
-      pan: rawLead.pan,
+      mobile: rawLead.mobile || rawLead.phone || "",
+      pan: rawLead.pan || rawLead.pancard || "",
       stage: "VALIDATION_FAILED",
       success: false,
       reason: validation.reason,
@@ -484,12 +518,17 @@ async function processSingleLead(rawLead) {
 // 7. MONGODB BATCH WORKER LOOP
 // ==========================================
 async function start() {
+  validateEnvConfig();
   allowedPincodeSet = loadPincodesFromExcel();
 
   console.log("====================================================");
-  console.log("🚀 Zaylo Worker Started (MongoDB + 3-Step Pipeline)");
-  console.log(`🎯 Quota: ${DAILY_LIMIT} | Age: ${MIN_AGE}-${MAX_AGE} | Salary >= ₹${MIN_SALARY}`);
-  console.log(`📂 DB: ${DB_NAME} | Leads: ${LEAD_COLLECTION} | Responses: ${RESPONSE_COLLECTION}`);
+  console.log("🚀 Zaylo Worker Started (STRICT SALARIED ONLY)");
+  console.log(
+    `🎯 Quota: ${DAILY_LIMIT} | Age: ${MIN_AGE}-${MAX_AGE} | Salary >= ₹${MIN_SALARY}`
+  );
+  console.log(
+    `📂 DB: ${DB_NAME} | Leads: ${LEAD_COLLECTION} | Responses: ${RESPONSE_COLLECTION}`
+  );
   console.log("====================================================\n");
 
   const client = new MongoClient(MONGO_URI);
@@ -504,7 +543,10 @@ async function start() {
     const leadsCollection = db.collection(LEAD_COLLECTION);
     const responseCollection = db.collection(RESPONSE_COLLECTION);
 
-    await leadsCollection.createIndex({ "lenders.zaylo.processed": 1, createdAt: -1 });
+    await leadsCollection.createIndex({
+      "lenders.zaylo.processed": 1,
+      createdAt: -1,
+    });
     await responseCollection.createIndex({ userId: 1, createdAt: -1 });
 
     const query = buildPendingQuery();
@@ -521,7 +563,7 @@ async function start() {
 
       if (!leadsList || leadsList.length === 0) {
         console.log(
-          `[${new Date().toISOString()}] No pending leads found. Waiting ${
+          `[${new Date().toISOString()}] No pending salaried leads found. Waiting ${
             POLL_INTERVAL_MS / 1000
           }s...`
         );
@@ -554,8 +596,11 @@ async function start() {
 
           fs.appendFileSync(
             CONFIG.LOG_FILE,
-            JSON.stringify({ timestamp: now.toISOString(), name: nameLog, ...result }) +
-              "\n"
+            JSON.stringify({
+              timestamp: now.toISOString(),
+              name: nameLog,
+              ...result,
+            }) + "\n"
           );
 
           await leadsCollection.updateOne(
@@ -584,7 +629,9 @@ async function start() {
         } catch (err) {
           console.error("Error:", err.message);
           if (err.message.startsWith("CRITICAL_AUTH_ERROR")) {
-            console.error("Stopping loop immediately due to 401/403 Auth/IP issue.");
+            console.error(
+              "Stopping loop immediately due to 401/403 Auth/IP issue."
+            );
             break;
           }
           stats.failed++;
