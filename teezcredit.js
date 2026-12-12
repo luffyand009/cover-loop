@@ -1,6 +1,5 @@
 const { MongoClient } = require("mongodb");
 const axios = require("axios");
-const fs = require("fs");
 const path = require("path");
 const XLSX = require("xlsx");
 require("dotenv").config();
@@ -26,11 +25,7 @@ const TEZCREDIT_CONFIG = {
     "pk_live_538e2a8096_c7a9e2f4b1d8c6a3f5e7b8j4c4a6f8e1c1h7",
 };
 
-const PINCODE_FILE_CANDIDATES = [
-  process.env.TEZCREDIT_PINCODE_FILE,
-  path.join(__dirname, "xlsx", "tezcredit.xlsx"),
-  path.join(__dirname, "tezcredit.xlsx"),
-].filter(Boolean);
+const PINCODE_FILE_PATH = path.join(__dirname, "xlsx", "tezcredit.xlsx");
 
 const MIN_AGE = Number(process.env.TEZCREDIT_MIN_AGE || 21);
 const MAX_AGE = Number(process.env.TEZCREDIT_MAX_AGE || 58);
@@ -46,44 +41,35 @@ function log(level, message) {
 }
 
 function loadValidPincodes() {
-  for (const filePath of PINCODE_FILE_CANDIDATES) {
-    try {
-      if (!fs.existsSync(filePath)) continue;
-      const workbook = XLSX.readFile(filePath);
-      const sheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[sheetName];
-      const data = XLSX.utils.sheet_to_json(worksheet, { defval: "" });
-      const pincodes = new Set();
+  try {
+    const workbook = XLSX.readFile(PINCODE_FILE_PATH);
+    const sheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[sheetName];
 
-      data.forEach((row) => {
-        const pinKey = Object.keys(row).find((key) => {
-          const k = key.trim().toLowerCase();
-          return k === "pincode" || k === "pin_code" || k === "pin";
-        });
-        const rawVal = pinKey ? row[pinKey] : Object.values(row)[0];
-        const cleanPin = String(rawVal || "")
-          .replace(/\D/g, "")
-          .trim()
-          .slice(0, 6);
-        if (/^\d{6}$/.test(cleanPin)) {
+    const data = XLSX.utils.sheet_to_json(worksheet);
+    const pincodes = new Set();
+
+    data.forEach((row) => {
+      const pinKey = Object.keys(row).find(
+        (key) =>
+          key.trim().toLowerCase() === "pincode" ||
+          key.trim().toLowerCase() === "pin"
+      );
+
+      if (pinKey && row[pinKey]) {
+        const cleanPin = String(row[pinKey]).trim();
+        if (cleanPin) {
           pincodes.add(cleanPin);
         }
-      });
-
-      if (pincodes.size > 0) {
-        log(
-          "INFO",
-          `✅ Loaded ${pincodes.size} valid pincodes from ${filePath}.`
-        );
-        return pincodes;
       }
-    } catch (error) {
-      log("WARN", `Error reading pincode file (${filePath}): ${error.message}`);
-    }
-  }
+    });
 
-  log("ERROR", "❌ No valid pincodes loaded from Excel.");
-  return new Set();
+    console.log(`✅ Loaded ${pincodes.size} valid pincodes from Excel.`);
+    return pincodes;
+  } catch (error) {
+    console.error(`❌ Error loading pincode file: ${error.message}`);
+    return new Set();
+  }
 }
 
 const allowedPincodes = loadValidPincodes();
@@ -167,6 +153,7 @@ function splitFullName(fullName) {
   };
 }
 
+// API hit hone se pehle validation check
 function shouldSkip(lead) {
   const cleanMobile = String(
     lead.phone || lead.phoneNumber || lead.mobile || ""
@@ -176,10 +163,6 @@ function shouldSkip(lead) {
   const cleanPan = String(lead.pan || lead.pancard || lead.pancard_num || "")
     .toUpperCase()
     .trim();
-  const cleanPin = String(lead.pincode || lead.pin_code || lead.pin || "")
-    .replace(/\D/g, "")
-    .trim()
-    .slice(0, 6);
 
   if (
     !/^[6-9]\d{9}$/.test(cleanMobile) ||
@@ -197,7 +180,8 @@ function shouldSkip(lead) {
     return "NOT_SALARIED";
   }
 
-  if (allowedPincodes.size > 0 && !allowedPincodes.has(cleanPin)) {
+  const leadPincode = String(lead.pincode || "").trim();
+  if (allowedPincodes.size > 0 && !allowedPincodes.has(leadPincode)) {
     return "EXCLUDED_PINCODE";
   }
 
@@ -226,10 +210,7 @@ function buildPayload(lead) {
   const cleanPan = String(lead.pan || lead.pancard || lead.pancard_num || "")
     .toUpperCase()
     .trim();
-  const cleanPin = String(lead.pincode || lead.pin_code || lead.pin || "")
-    .replace(/\D/g, "")
-    .trim()
-    .slice(0, 6);
+  const leadPincode = String(lead.pincode || "").trim();
 
   const { first_name, last_name } = splitFullName(
     lead.name || `${lead.first_name || ""} ${lead.last_name || ""}`
@@ -281,7 +262,7 @@ function buildPayload(lead) {
       lead.state && String(lead.state).toUpperCase() !== "NA"
         ? String(lead.state).trim()
         : "Haryana",
-    pin_code: cleanPin || "122001",
+    pin_code: leadPincode || "122001",
     salary_date:
       lead.salary_date && /^\d{4}-\d{2}-\d{2}$/.test(String(lead.salary_date).trim())
         ? String(lead.salary_date).trim()
@@ -301,8 +282,9 @@ async function processLead(item, leadCol, responseCol) {
   if (skipReason) {
     log(
       "WARN",
-      `Skipped lead ${item.phone || item._id || "UNKNOWN"} due to: ${skipReason}`
+      `Skipped lead ${item.phone || "UNKNOWN"} due to: ${skipReason}`
     );
+
     if (item._id) {
       await leadCol.updateOne(
         { _id: item._id },
@@ -338,7 +320,6 @@ async function processLead(item, leadCol, responseCol) {
     const isSuccess = statusTag === "ACCEPTED" || statusTag === "DUPLICATE";
 
     await responseCol.insertOne({
-      leadId: item._id,
       phone: payload.mobile,
       name: `${payload.first_name} ${payload.last_name}`.trim(),
       pan: payload.pancard_num,
@@ -356,7 +337,7 @@ async function processLead(item, leadCol, responseCol) {
     if (statusTag === "DUPLICATE") {
       log("WARN", `Duplicate lead recorded: ${payload.mobile}`);
     } else if (statusTag === "ACCEPTED") {
-      log("INFO", `Successfully accepted lead: ${payload.mobile}`);
+      log("INFO", `Successfully processed lead: ${payload.mobile}`);
     } else {
       log(
         "ERROR",
@@ -368,21 +349,48 @@ async function processLead(item, leadCol, responseCol) {
 
     return isSuccess;
   } catch (err) {
-    await leadCol.updateOne(
-      { _id: item._id },
-      { $addToSet: { processed: `${LENDER_NAME}: ERROR_NETWORK` } }
-    );
-    log("ERROR", `Failed for lead ${payload.mobile}: ${err.message}`);
+    if (err.response) {
+      const errData = err.response.data;
+      if (typeof errData === "object" && errData !== null) {
+        const errorStatusTag = errData.message || "ERROR";
+        await leadCol.updateOne(
+          { _id: item._id },
+          {
+            $addToSet: {
+              processed: `${LENDER_NAME}: ERROR_${errorStatusTag}`,
+            },
+          }
+        );
+        log(
+          "ERROR",
+          `API Error for lead ${payload.mobile}: ${JSON.stringify(errData)}`
+        );
+      } else {
+        await leadCol.updateOne(
+          { _id: item._id },
+          {
+            $addToSet: {
+              processed: `${LENDER_NAME}: ERROR_HTML_OR_STRING`,
+            },
+          }
+        );
+        log(
+          "ERROR",
+          `Failed for lead ${payload.mobile} with status/HTML: ${errData}`
+        );
+      }
+    } else {
+      await leadCol.updateOne(
+        { _id: item._id },
+        { $addToSet: { processed: `${LENDER_NAME}: ERROR_NETWORK` } }
+      );
+      log("ERROR", `Failed for lead ${payload.mobile}: ${err.message}`);
+    }
     return false;
   }
 }
 
 async function main() {
-  if (!MONGO_URI) {
-    log("ERROR", "❌ Missing MONGO_URI_COVER or MONGO_URL in environment.");
-    return;
-  }
-
   if (allowedPincodes.size === 0) {
     log("ERROR", "❌ No pincodes loaded from Excel. Aborting execution.");
     return;
