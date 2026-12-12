@@ -8,8 +8,10 @@ const { MongoClient } = require("mongodb");
 // ==========================================
 // 1. ZAYLO LOAN & MONGODB CONFIGURATION
 // ==========================================
+const DEFAULT_MONGO_URI =
+  "mongodb://coverloopAdmin:coverloops_runbasedvisahl@72.61.241.6:27017/coverloop?authSource=coverloop";
 const MONGO_URI =
-  process.env.MONGO_URI_COVER || process.env.MONGO_URI || "";
+  process.env.MONGO_URI_COVER || process.env.MONGO_URI || DEFAULT_MONGO_URI;
 const DB_NAME = process.env.DB_NAME || "coverloop";
 const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "keshvadb";
 const RESPONSE_COLLECTION =
@@ -38,8 +40,12 @@ const CONFIG = {
   BASE_URL:
     process.env.ZAYLO_BASE_URL ||
     "https://backend.zayloloan.com/api/third-party/loan-aggregator",
-  API_KEY: process.env.ZAYLO_API_KEY || "",
-  ENCRYPTION_KEY: process.env.ZAYLO_ENCRYPTION_KEY || "",
+  API_KEY:
+    process.env.ZAYLO_API_KEY ||
+    "rlwjw5c7s8qqvhwu5swi1pmqwmtblmuas7knsp4tnur8jlb837gqcyv15i",
+  ENCRYPTION_KEY:
+    process.env.ZAYLO_ENCRYPTION_KEY ||
+    "jvvqQiXgmQo7IlyK8juRgQ64nWftsl8K8XqUrCxils-L6hKXRwBXo0IVv-fvDQC2",
   DEFAULT_CONSENT_IP: process.env.ZAYLO_DEFAULT_CONSENT_IP || "72.60.205.182",
   DELAY_BETWEEN_LEADS_MS: Number(process.env.DELAY_BETWEEN_LEADS_MS || 1500),
   LOG_FILE: process.env.ZAYLO_LOG_FILE || "./zaylo_loop_results.jsonl",
@@ -48,19 +54,6 @@ const CONFIG = {
 let isShuttingDown = false;
 let allowedPincodeSet = new Set();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function validateEnvConfig() {
-  const missing = [];
-  if (!MONGO_URI) missing.push("MONGO_URI_COVER / MONGO_URI");
-  if (!CONFIG.API_KEY) missing.push("ZAYLO_API_KEY");
-  if (!CONFIG.ENCRYPTION_KEY) missing.push("ZAYLO_ENCRYPTION_KEY");
-
-  if (missing.length > 0) {
-    throw new Error(
-      `Missing required environment variables in .env: ${missing.join(", ")}`
-    );
-  }
-}
 
 // ==========================================
 // 2. LOAD PINCODES FROM EXCEL / XLS
@@ -518,7 +511,6 @@ async function processSingleLead(rawLead) {
 // 7. MONGODB BATCH WORKER LOOP
 // ==========================================
 async function start() {
-  validateEnvConfig();
   allowedPincodeSet = loadPincodesFromExcel();
 
   console.log("====================================================");
