@@ -2,6 +2,7 @@ const { MongoClient, ObjectId } = require("mongodb");
 const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
+const XLSX = require("xlsx");
 require("dotenv").config();
 
 // ============================================================================
@@ -18,6 +19,22 @@ const RESPONSE_COLLECTION =
   process.env.TEZCREDIT_RESPONSE_COLLECTION || "tezcreditLeadResponses";
 const LENDER_NAME = "tezcredit";
 const STATE_FILE = path.join(__dirname, ".tezcredit_state.json");
+
+const PINCODE_FILE_CANDIDATES = [
+  process.env.TEZCREDIT_PINCODE_FILE,
+  path.join(__dirname, "xlsx", "tezcredit.xlsx"),
+  path.join(__dirname, "tezcredit.xlsx"),
+].filter(Boolean);
+const PINCODE_SHEET_NAME = process.env.TEZCREDIT_PINCODE_SHEET || "";
+const PINCODE_COLUMN_NAME = process.env.TEZCREDIT_PINCODE_COLUMN || "pincode";
+
+const MIN_AGE = Number(process.env.TEZCREDIT_MIN_AGE || 21);
+const MAX_AGE = Number(process.env.TEZCREDIT_MAX_AGE || 58);
+const MIN_INCOME = Number(process.env.TEZCREDIT_MIN_INCOME || 20000);
+const STRICT_SALARIED_ONLY = true;
+const DAILY_LIMIT = Number(
+  process.argv[2] || process.env.TEZCREDIT_DAILY_LIMIT || 0
+); // 0 = unlimited
 
 const TEZCREDIT_CONFIG = {
   url:
@@ -50,6 +67,7 @@ let client;
 let leadCol;
 let responseCol;
 let isShuttingDown = false;
+let allowedPincodes = new Set();
 
 const processedLeadIds = new Set();
 const pushedMobiles = new Set();
@@ -63,7 +81,73 @@ function log(level, message) {
 }
 
 // ============================================================================
-// 2. LOCAL CHECKPOINT STATE (Response collection par extra find() nahi)
+// 2. EXCEL / CSV SE PINCODES LOAD KARNE KA FUNCTION
+// ============================================================================
+function loadValidPincodes() {
+  const pincodes = new Set();
+  const targetColLower = PINCODE_COLUMN_NAME.trim().toLowerCase();
+
+  for (const filePath of PINCODE_FILE_CANDIDATES) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+
+      const workbook = XLSX.readFile(filePath);
+      const sheetName = PINCODE_SHEET_NAME || workbook.SheetNames[0];
+      const worksheet = workbook.Sheets[sheetName];
+      if (!worksheet) continue;
+
+      const rows = XLSX.utils.sheet_to_json(worksheet, { defval: "" });
+      for (const row of rows) {
+        let rawVal = "";
+        for (const [key, val] of Object.entries(row)) {
+          const k = String(key).trim().toLowerCase();
+          if (
+            k === targetColLower ||
+            k === "pincode" ||
+            k === "pin_code" ||
+            k === "pin"
+          ) {
+            rawVal = val;
+            break;
+          }
+        }
+        if (rawVal === "" || rawVal === null || rawVal === undefined) {
+          rawVal = Object.values(row)[0];
+        }
+
+        const cleaned = String(rawVal || "")
+          .replace(/\D/g, "")
+          .trim()
+          .slice(0, 6);
+        if (/^\d{6}$/.test(cleaned)) {
+          pincodes.add(cleaned);
+        }
+      }
+
+      if (pincodes.size > 0) {
+        log(
+          "INFO",
+          `📍 Excel se ${pincodes.size} valid pincodes load hue (${filePath})`
+        );
+        return pincodes;
+      }
+    } catch (err) {
+      log(
+        "WARN",
+        `Pincode file (${filePath}) padhne mein dikkat aayi: ${err.message}`
+      );
+    }
+  }
+
+  log(
+    "WARN",
+    `📍 Koi pincode Excel file nahi mili ya list khali hai — sab pincodes allow rahenge.`
+  );
+  return pincodes;
+}
+
+// ============================================================================
+// 3. LOCAL CHECKPOINT STATE
 // ============================================================================
 function loadLocalState() {
   try {
@@ -96,9 +180,10 @@ function saveLocalState() {
 }
 
 // ============================================================================
-// 3. MONGODB CONNECTION
+// 4. MONGODB CONNECTION & LEAD MARKING
 // ============================================================================
 async function connectMongo() {
+  allowedPincodes = loadValidPincodes();
   loadLocalState();
   client = new MongoClient(MONGO_URI);
   await client.connect();
@@ -108,13 +193,63 @@ async function connectMongo() {
 
   log(
     "INFO",
-    `✅ MongoDB Connected | DB: ${DB_NAME} | Source: ${LEAD_COLLECTION} | Response: ${RESPONSE_COLLECTION} | Cached Processed: ${processedLeadIds.size}`
+    `✅ MongoDB Connected | DB: ${DB_NAME} | Source: ${LEAD_COLLECTION} | Response: ${RESPONSE_COLLECTION} | SalariedOnly: ${STRICT_SALARIED_ONLY} | Age: ${MIN_AGE}-${MAX_AGE} | MinIncome: ₹${MIN_INCOME} | Pincodes: ${allowedPincodes.size} | DailyLimit: ${DAILY_LIMIT || "Unlimited"} | Cached: ${processedLeadIds.size}`
   );
 }
 
+async function markLeadProcessedInDb(leadId, statusTag) {
+  try {
+    await leadCol.updateOne(
+      { _id: leadId },
+      {
+        $set: {
+          [`lenders.${LENDER_NAME}.processed`]: true,
+          [`lenders.${LENDER_NAME}.status`]: statusTag,
+          [`lenders.${LENDER_NAME}.processedAt`]: new Date(),
+        },
+        $addToSet: {
+          processed: `${LENDER_NAME}:${statusTag}`,
+        },
+      }
+    );
+  } catch (err) {
+    log("WARN", `Lead ${leadId} ka DB status update nahi ho paya: ${err.message}`);
+  }
+}
+
 // ============================================================================
-// 4. DOB NORMALIZATION & VALIDATION HELPERS
+// 5. DOB, AGE, EMPLOYMENT & DATA VALIDATION HELPERS
 // ============================================================================
+function parseDobToDate(dobRaw) {
+  if (dobRaw === null || dobRaw === undefined || String(dobRaw).trim() === "") {
+    return null;
+  }
+
+  if (dobRaw instanceof Date && !Number.isNaN(dobRaw.getTime())) {
+    return dobRaw;
+  }
+
+  let str = String(dobRaw).trim();
+  if (str.includes("T")) str = str.split("T")[0];
+
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    const [, day, month, year] = dmyMatch;
+    const dt = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  const ymdMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (ymdMatch) {
+    const [, year, month, day] = ymdMatch;
+    const dt = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  const temp = new Date(str);
+  return Number.isNaN(temp.getTime()) ? null : temp;
+}
+
 function calculateExactAge(dobDate, refDate = new Date()) {
   let age = refDate.getUTCFullYear() - dobDate.getUTCFullYear();
   const monthDiff = refDate.getUTCMonth() - dobDate.getUTCMonth();
@@ -127,56 +262,36 @@ function calculateExactAge(dobDate, refDate = new Date()) {
   return age;
 }
 
-function resolveDob(dobRaw) {
-  const DEFAULT_DOB = "1995-01-01";
-
-  if (dobRaw === null || dobRaw === undefined || String(dobRaw).trim() === "") {
-    return DEFAULT_DOB;
-  }
-
-  let parsedDate = null;
-
-  if (dobRaw instanceof Date && !Number.isNaN(dobRaw.getTime())) {
-    parsedDate = dobRaw;
-  } else {
-    let str = String(dobRaw).trim();
-    if (str.includes("T")) str = str.split("T")[0];
-
-    const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
-    if (dmyMatch) {
-      const [, day, month, year] = dmyMatch;
-      parsedDate = new Date(
-        Date.UTC(Number(year), Number(month) - 1, Number(day))
-      );
-    } else {
-      const ymdMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
-      if (ymdMatch) {
-        const [, year, month, day] = ymdMatch;
-        parsedDate = new Date(
-          Date.UTC(Number(year), Number(month) - 1, Number(day))
-        );
-      } else {
-        const temp = new Date(str);
-        if (!Number.isNaN(temp.getTime())) {
-          parsedDate = temp;
-        }
-      }
-    }
-  }
-
-  if (!parsedDate || Number.isNaN(parsedDate.getTime())) {
-    return DEFAULT_DOB;
-  }
-
-  const age = calculateExactAge(parsedDate);
-  if (age < 21 || age > 58) {
-    return DEFAULT_DOB;
-  }
-
-  const yyyy = parsedDate.getUTCFullYear();
-  const mm = String(parsedDate.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(parsedDate.getUTCDate()).padStart(2, "0");
+function formatIsoDob(dt) {
+  const yyyy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd}`;
+}
+
+function resolveSalaryDate(rawSalaryDate) {
+  if (rawSalaryDate && /^\d{4}-\d{2}-\d{2}$/.test(String(rawSalaryDate).trim())) {
+    return String(rawSalaryDate).trim();
+  }
+  const now = new Date();
+  const lastDay = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)
+  );
+  return formatIsoDob(lastDay);
+}
+
+function resolveEmploymentType(doc) {
+  const empRaw = String(
+    doc.employment_type || doc.employmentType || doc.employment || ""
+  )
+    .trim()
+    .toUpperCase();
+
+  if (!empRaw) return "MISSING";
+  if (/^(SALARIED|SALARIAT|SAL)/.test(empRaw) || empRaw.includes("SALARIED")) {
+    return "Salaried";
+  }
+  return empRaw;
 }
 
 function splitFullName(fullName) {
@@ -190,15 +305,62 @@ function splitFullName(fullName) {
   return { first_name, last_name };
 }
 
+function extractIncome(doc) {
+  const raw =
+    doc.income ?? doc.monthly_income ?? doc.monthly_salary ?? doc.salary ?? 0;
+  const num = Number(String(raw).replace(/[^0-9.]/g, ""));
+  return Number.isFinite(num) ? num : 0;
+}
+
+function extractPincode(doc) {
+  return String(doc.pincode || doc.pin_code || doc.pin || "")
+    .replace(/\D/g, "")
+    .trim()
+    .slice(0, 6);
+}
+
 function validateLeadQuality(doc) {
-  const cleanMobile = String(
-    doc.phone || doc.phoneNumber || doc.mobile || ""
-  )
+  const cleanMobile = String(doc.phone || doc.phoneNumber || doc.mobile || "")
     .replace(/\D/g, "")
     .slice(-10);
   const cleanPan = String(doc.pan || doc.pancard || doc.pancard_num || "")
     .toUpperCase()
     .trim();
+  const cleanPincode = extractPincode(doc);
+
+  const employmentType = resolveEmploymentType(doc);
+  const parsedDob = parseDobToDate(
+    doc.dob || doc.date_of_birth || doc.dateOfBirth
+  );
+  const age = parsedDob ? calculateExactAge(parsedDob) : null;
+  const formattedDob = parsedDob ? formatIsoDob(parsedDob) : "";
+  const income = extractIncome(doc);
+
+  if (STRICT_SALARIED_ONLY && employmentType !== "Salaried") {
+    return {
+      ok: false,
+      reason: `NON_SALARIED_LEAD_FOUND_${employmentType}`,
+      cleanMobile,
+      cleanPan,
+      cleanPincode,
+      formattedDob,
+      employmentType,
+    };
+  }
+
+  if (allowedPincodes.size > 0) {
+    if (!/^\d{6}$/.test(cleanPincode) || !allowedPincodes.has(cleanPincode)) {
+      return {
+        ok: false,
+        reason: `UNSERVICEABLE_PINCODE_${cleanPincode || "MISSING"}`,
+        cleanMobile,
+        cleanPan,
+        cleanPincode,
+        formattedDob,
+        employmentType,
+      };
+    }
+  }
 
   if (
     !/^[6-9]\d{9}$/.test(cleanMobile) ||
@@ -210,47 +372,71 @@ function validateLeadQuality(doc) {
       reason: "INVALID_OR_DUMMY_MOBILE",
       cleanMobile,
       cleanPan,
+      cleanPincode,
+      formattedDob,
+      employmentType,
     };
   }
 
-  if (
-    !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(cleanPan) ||
-    cleanPan === "ABCDE1234F"
-  ) {
+  if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(cleanPan) || cleanPan === "ABCDE1234F") {
     return {
       ok: false,
       reason: "INVALID_OR_DUMMY_PAN",
       cleanMobile,
       cleanPan,
+      cleanPincode,
+      formattedDob,
+      employmentType,
     };
   }
 
-  const income = Number(
-    String(doc.income || doc.monthly_income || doc.monthly_salary || "0").replace(
-      /[^0-9.]/g,
-      ""
-    )
-  );
-  if (Number.isFinite(income) && income > 0 && income < 10000) {
+  if (age === null || age < MIN_AGE || age > MAX_AGE) {
     return {
       ok: false,
-      reason: "BELOW_MIN_SALARY_THRESHOLD",
+      reason: `AGE_OUT_OF_RANGE_${MIN_AGE}_${MAX_AGE}_AGE_${age ?? "NA"}`,
       cleanMobile,
       cleanPan,
+      cleanPincode,
+      formattedDob,
+      employmentType,
     };
   }
 
-  return { ok: true, cleanMobile, cleanPan };
+  if (income < MIN_INCOME) {
+    return {
+      ok: false,
+      reason: `INCOME_BELOW_${MIN_INCOME}_FOUND_${income}`,
+      cleanMobile,
+      cleanPan,
+      cleanPincode,
+      formattedDob,
+      employmentType,
+    };
+  }
+
+  return {
+    ok: true,
+    cleanMobile,
+    cleanPan,
+    cleanPincode,
+    formattedDob,
+    employmentType,
+    income,
+  };
 }
 
-function buildPayload(doc, cleanMobile, cleanPan, resolvedDob) {
+function buildPayload(
+  doc,
+  cleanMobile,
+  cleanPan,
+  cleanPincode,
+  resolvedDob,
+  income
+) {
   const { first_name, last_name } = splitFullName(
     doc.name || `${doc.first_name || ""} ${doc.last_name || ""}`
   );
-  const rawPin = String(doc.pincode || doc.pin_code || "")
-    .replace(/\D/g, "")
-    .slice(0, 6);
-  const validPin = /^\d{6}$/.test(rawPin) ? rawPin : "122001";
+  const validPin = /^\d{6}$/.test(cleanPincode) ? cleanPincode : "122001";
 
   const rawEmail = String(doc.email || "").trim();
   const validEmail =
@@ -268,14 +454,7 @@ function buildPayload(doc, cleanMobile, cleanPan, resolvedDob) {
   const validAddress =
     rawAddress && rawAddress.toUpperCase() !== "NA" ? rawAddress : validCity;
 
-  const salaryVal = Number(
-    String(doc.income || doc.monthly_income || doc.monthly_salary || "0").replace(
-      /[^0-9.]/g,
-      ""
-    )
-  );
-  const monthlySalary =
-    Number.isFinite(salaryVal) && salaryVal > 0 ? salaryVal : 35000;
+  const monthlySalary = income >= MIN_INCOME ? income : MIN_INCOME;
 
   return {
     mobile: cleanMobile,
@@ -299,7 +478,7 @@ function buildPayload(doc, cleanMobile, cleanPan, resolvedDob) {
         ? String(doc.state).trim()
         : "Haryana",
     pin_code: validPin,
-    salary_date: "2026-12-31",
+    salary_date: resolveSalaryDate(doc.salary_date),
     monthly_salary: monthlySalary,
     employment_type: "Salaried",
     received_salary: "Bank Transfer",
@@ -311,7 +490,7 @@ function buildPayload(doc, cleanMobile, cleanPan, resolvedDob) {
 }
 
 // ============================================================================
-// 5. SINGLE LEAD PROCESSOR (tezcreditLeadResponses mein insert)
+// 6. SINGLE LEAD PROCESSOR
 // ============================================================================
 async function safeInsertResponse(doc) {
   try {
@@ -323,21 +502,23 @@ async function safeInsertResponse(doc) {
 
 async function sendLead(lead) {
   const leadIdStr = String(lead._id);
-  const resolvedDob = resolveDob(lead.dob || lead.date_of_birth);
   const quality = validateLeadQuality(lead);
 
-  // Step 1: Pre-flight quality check
+  // Step 1: Salaried, Pincode, Quality, Age (21-58) & Income (>= 20000) check
   if (!quality.ok) {
     await safeInsertResponse({
       leadId: lead._id,
       phone: quality.cleanMobile,
       pan: quality.cleanPan,
-      dob: resolvedDob,
+      pincode: quality.cleanPincode,
+      dob: quality.formattedDob,
+      employment_type: quality.employmentType,
       lender: LENDER_NAME,
       status: "LOCAL_FILTER_REJECTED",
       reject_reason: quality.reason,
       createdAt: new Date(),
     });
+    await markLeadProcessedInDb(lead._id, "local_filter_rejected");
     processedLeadIds.add(leadIdStr);
     saveLocalState();
     STATS.skipped += 1;
@@ -357,12 +538,15 @@ async function sendLead(lead) {
       leadId: lead._id,
       phone: quality.cleanMobile,
       pan: quality.cleanPan,
-      dob: resolvedDob,
+      pincode: quality.cleanPincode,
+      dob: quality.formattedDob,
+      employment_type: quality.employmentType,
       lender: LENDER_NAME,
       status: "DUPLICATE_SKIPPED",
       reject_reason: "LOCAL_CHECKPOINT_DEDUPE",
       createdAt: new Date(),
     });
+    await markLeadProcessedInDb(lead._id, "duplicate_skipped");
     processedLeadIds.add(leadIdStr);
     saveLocalState();
     STATS.skipped += 1;
@@ -378,7 +562,9 @@ async function sendLead(lead) {
     lead,
     quality.cleanMobile,
     quality.cleanPan,
-    resolvedDob
+    quality.cleanPincode,
+    quality.formattedDob,
+    quality.income
   );
 
   try {
@@ -396,13 +582,14 @@ async function sendLead(lead) {
     const httpStatus = res.status;
     const responseBody = res.data || {};
 
-    // 401/403 par Circuit Breaker
     if (httpStatus === 401 || httpStatus === 403) {
       console.error(
         `\n[CIRCUIT BREAKER] HTTP ${httpStatus} aaya:`,
         JSON.stringify(responseBody)
       );
-      console.error("[CIRCUIT BREAKER] Worker 5 minute ke liye pause ho raha hai...\n");
+      console.error(
+        "[CIRCUIT BREAKER] Worker 5 minute ke liye pause ho raha hai...\n"
+      );
       return { circuitBreak: true };
     }
 
@@ -419,12 +606,13 @@ async function sendLead(lead) {
       mappedStatus = "FAILED_VALIDATION";
     }
 
-    // Step 4: Full response 'tezcreditLeadResponses' mein save karna
     await safeInsertResponse({
       leadId: lead._id,
       phone: quality.cleanMobile,
       pan: quality.cleanPan,
-      dob: resolvedDob,
+      pincode: quality.cleanPincode,
+      dob: quality.formattedDob,
+      employment_type: quality.employmentType,
       lender: LENDER_NAME,
       status: mappedStatus,
       http_status: httpStatus,
@@ -434,6 +622,7 @@ async function sendLead(lead) {
       createdAt: new Date(),
     });
 
+    await markLeadProcessedInDb(lead._id, mappedStatus.toLowerCase());
     processedLeadIds.add(leadIdStr);
     if (mappedStatus === "ACCEPTED" || httpStatus === 409) {
       pushedMobiles.add(quality.cleanMobile);
@@ -441,7 +630,6 @@ async function sendLead(lead) {
     }
     saveLocalState();
 
-    // Stats update
     STATS.totalProcessed += 1;
     if (mappedStatus === "ACCEPTED") STATS.accepted += 1;
     else if (httpStatus === 409) STATS.conflict409 += 1;
@@ -449,10 +637,9 @@ async function sendLead(lead) {
     else if (httpStatus === 502) STATS.verification502 += 1;
     else STATS.errors += 1;
 
-    // Live terminal log
     console.log("\n============================================================");
     console.log(
-      `[LEAD PUSHED] ID: ${leadIdStr} | Name: ${payload.first_name} ${payload.last_name} | Phone: ${quality.cleanMobile} | PAN: ${quality.cleanPan} | DOB: ${resolvedDob}`
+      `[LEAD PUSHED] ID: ${leadIdStr} | Name: ${payload.first_name} ${payload.last_name} | Phone: ${quality.cleanMobile} | PAN: ${quality.cleanPan} | Pin: ${quality.cleanPincode} | DOB: ${quality.formattedDob} | Income: ₹${quality.income} | Emp: Salaried`
     );
     console.log(`[HTTP STATUS] ${httpStatus} | Mapped Status: ${mappedStatus}`);
     console.log("[API RESPONSE]:", JSON.stringify(responseBody, null, 2));
@@ -468,13 +655,16 @@ async function sendLead(lead) {
       leadId: lead._id,
       phone: quality.cleanMobile,
       pan: quality.cleanPan,
-      dob: resolvedDob,
+      pincode: quality.cleanPincode,
+      dob: quality.formattedDob,
+      employment_type: quality.employmentType,
       lender: LENDER_NAME,
       status: "NETWORK_ERROR",
       reject_reason: err.message,
       payloadSent: payload,
       createdAt: new Date(),
     });
+    await markLeadProcessedInDb(lead._id, "network_error");
     processedLeadIds.add(leadIdStr);
     saveLocalState();
     log("ERROR", `Lead ${leadIdStr} | Network/Timeout Error: ${err.message}`);
@@ -483,15 +673,53 @@ async function sendLead(lead) {
 }
 
 // ============================================================================
-// 6. MAIN SEQUENTIAL NODE.JS LOOP
+// 7. MAIN SEQUENTIAL NODE.JS LOOP
 // ============================================================================
 function buildUnprocessedFilter() {
+  const conditions = [
+    { [`lenders.${LENDER_NAME}.processed`]: { $ne: true } },
+    {
+      $or: [
+        { processed: { $exists: false } },
+        { processed: { $not: { $regex: new RegExp(`^${LENDER_NAME}:`, "i") } } },
+      ],
+    },
+  ];
+
   const excludeIds = Array.from(processedLeadIds)
     .slice(-10000)
     .filter((id) => ObjectId.isValid(id))
     .map((id) => new ObjectId(id));
 
-  return excludeIds.length > 0 ? { _id: { $nin: excludeIds } } : {};
+  if (excludeIds.length > 0) {
+    conditions.push({ _id: { $nin: excludeIds } });
+  }
+
+  if (STRICT_SALARIED_ONLY) {
+    conditions.push({
+      $or: [
+        { employment_type: /^salar/i },
+        { employmentType: /^salar/i },
+        { employment: /^salar/i },
+      ],
+    });
+  }
+
+  if (allowedPincodes.size > 0) {
+    const pinArray = Array.from(allowedPincodes);
+    const pinNumericArray = pinArray.map(Number).filter((n) => !Number.isNaN(n));
+    const allPins = [...pinArray, ...pinNumericArray];
+
+    conditions.push({
+      $or: [
+        { pincode: { $in: allPins } },
+        { pin_code: { $in: allPins } },
+        { pin: { $in: allPins } },
+      ],
+    });
+  }
+
+  return { $and: conditions };
 }
 
 async function startWorker() {
@@ -502,16 +730,29 @@ async function startWorker() {
   );
 
   while (!isShuttingDown) {
+    if (DAILY_LIMIT > 0 && STATS.totalProcessed >= DAILY_LIMIT) {
+      log(
+        "INFO",
+        `🎯 Daily limit (${DAILY_LIMIT}) poori ho gayi hai. Loop rok rahe hain.`
+      );
+      break;
+    }
+
     try {
+      const remaining =
+        DAILY_LIMIT > 0
+          ? Math.max(1, DAILY_LIMIT - STATS.totalProcessed)
+          : TEZCREDIT_CONFIG.batchLimit;
+      const limit = Math.min(TEZCREDIT_CONFIG.batchLimit, remaining);
+
       const filter = buildUnprocessedFilter();
-      const cursor = leadCol
-        .find(filter)
-        .sort({ _id: -1 })
-        .limit(TEZCREDIT_CONFIG.batchLimit);
+      const cursor = leadCol.find(filter).sort({ _id: -1 }).limit(limit);
       let pushedInCycle = 0;
 
       while (await cursor.hasNext()) {
         if (isShuttingDown) break;
+        if (DAILY_LIMIT > 0 && STATS.totalProcessed >= DAILY_LIMIT) break;
+
         const lead = await cursor.next();
         if (!lead) continue;
 
@@ -531,10 +772,14 @@ async function startWorker() {
         }
       }
 
+      if (DAILY_LIMIT > 0 && STATS.totalProcessed >= DAILY_LIMIT) {
+        break;
+      }
+
       if (pushedInCycle === 0) {
         log(
           "IDLE",
-          `'${LEAD_COLLECTION}' mein koi nayi lead nahi mili. ${
+          `'${LEAD_COLLECTION}' mein koi nayi matching salaried lead nahi mili. ${
             TEZCREDIT_CONFIG.idlePollMs / 1000
           }s baad dobara check hoga...`
         );
@@ -547,7 +792,7 @@ async function startWorker() {
   }
 
   saveLocalState();
-  log("INFO", "Worker cleanly band ho raha hai...");
+  log("INFO", `Worker cleanly band ho raha hai... Stats: ${JSON.stringify(STATS)}`);
   if (client) await client.close();
   process.exit(0);
 }
