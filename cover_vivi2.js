@@ -5,7 +5,7 @@ require("dotenv").config();
 const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
-const LEAD_COLLECTION = "keshvadb";
+const LEAD_COLLECTION = "keshva";
 const RESPONSE_COLLECTION = "cover_vivi";
 
 const BASE_URL = (process.env.VIVIFI_BASE_URL || "https://stageapi.finextqa.xyz:443").replace(/\/+$/, "");
