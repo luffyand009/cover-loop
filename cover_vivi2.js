@@ -5,18 +5,18 @@ require("dotenv").config();
 const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
-const LEAD_COLLECTION = "keshva";
+const LEAD_COLLECTION = "keshvadb";
 const RESPONSE_COLLECTION = "cover_vivi";
 
 const BASE_URL = (process.env.VIVIFI_BASE_URL || "https://stageapi.finextqa.xyz:443").replace(/\/+$/, "");
-const ACCESS_TOKEN_URL = `${BASE_URL}/api/AccessToken/Post`;
-const DEDUPE_API_URL = `${BASE_URL}/api/LeadCustomer/PostDedupeLead`;
-const SUBMIT_API_URL = `${BASE_URL}/api/LeadCustomer/PostLeadCustomerV1`;
+const ACCESS_TOKEN_URL = process.env.ACCESS_TOKEN_URL || `${BASE_URL}/api/AccessToken/Post`;
+const DEDUPE_API_URL = process.env.DEDUPE_API_URL || `${BASE_URL}/api/LeadCustomer/PostDedupeLead`;
+const SUBMIT_API_URL = process.env.SUBMIT_API_URL || `${BASE_URL}/api/LeadCustomer/PostLeadCustomerV1`;
 
-const USERNAME = process.env.VIVIFI_USERNAME;
-const PASSWORD = process.env.VIVIFI_PASSWORD;
+const USERNAME = process.env.VIVIFI_USERNAME || "";
+const PASSWORD = process.env.VIVIFI_PASSWORD || "";
 const CAMPAIGN_ID = Number(process.env.VIVIFI_CAMPAIGN_ID || 9192300);
-const LENDER_NAME = "vivifi";
+const LENDER_NAME = process.env.LENDER_NAME || "vivifi";
 
 // ------------ CONTROL ------------ //
 
@@ -25,18 +25,22 @@ const BATCH_SIZE = 300;
 const MAX_WORKERS = 7;
 const REQUEST_TIMEOUT = 30000; // ms
 const BATCH_DELAY = 1000; // ms
-const TOKEN_RETRY_DELAY = 15000; // ms when token request fails (e.g. 403/401/5xx)
+const TOKEN_RETRY_DELAY = 15000; // ms
 
 // --- TOKEN REFRESH CONTROL STATE --- //
 let cachedToken = null;
 let tokenExpiryTime = null;
-const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // 110 minutes (token validity ~2 hours)
+const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // 110 minutes (token valid for ~2 hours)
 
 // ---------------- LOGGING ---------------- //
 
 function log(level, message) {
   const timestamp = new Date().toISOString();
   console.log(`${timestamp} - ${level} - ${message}`);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ---------------- MONGO ---------------- //
@@ -177,10 +181,6 @@ function shouldSkip(lead) {
   return false;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 // ---------------- TOKEN MANAGEMENT ---------------- //
 
 async function getAccessToken(forceRefresh = false) {
@@ -191,7 +191,7 @@ async function getAccessToken(forceRefresh = false) {
   }
 
   if (!USERNAME || !PASSWORD) {
-    throw new Error("Missing VIVIFI_USERNAME or VIVIFI_PASSWORD in environment variables");
+    throw new Error("VIVIFI_USERNAME or VIVIFI_PASSWORD missing in environment");
   }
 
   log(
@@ -214,7 +214,7 @@ async function getAccessToken(forceRefresh = false) {
     cachedToken = token;
     tokenExpiryTime = Date.now() + REFRESH_INTERVAL_MS;
 
-    log("INFO", "✅ Vivifi Access Token cached.");
+    log("INFO", "✅ Vivifi Access Token cached successfully.");
     return cachedToken;
   } catch (err) {
     const status = err.response?.status || "NO_STATUS";
@@ -256,16 +256,20 @@ function buildPayload(doc, leadReferenceId = "") {
     personalDetails.LeadReferenceID = leadReferenceId;
   }
 
+  const addressDetails = {
+    ResidenceType: 1,
+  };
+  if (doc.pincode) {
+    addressDetails.PinCode = String(doc.pincode);
+  }
+
   return {
     Campaign: {
       CampaignId: CAMPAIGN_ID,
       IsMobile: false,
     },
     PersonalDetails: personalDetails,
-    CustomerAddressDetails: {
-      ResidenceType: 1,
-      PinCode: doc.pincode ? String(doc.pincode) : undefined,
-    },
+    CustomerAddressDetails: addressDetails,
     CustomerIncomeDetails: {
       IncomeType: mapIncomeType(doc.employment),
       GrossIncome: parseFloat(doc.income || 0),
