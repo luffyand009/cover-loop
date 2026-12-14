@@ -14,6 +14,7 @@ const DB_NAME = "coverloop";
 const LEAD_COLLECTION = "payme4";
 const RESPONSE_COLLECTION = "cashe_responses4";
 const LENDER_NAME = "cashe";
+const SAVE_ON_LEAD = true;
 
 // CASHe API URLs & Credentials
 const BASE_URL = "https://partners.cashe.co.in";
@@ -21,13 +22,13 @@ const DUPLICATE_CHECK_URL = `${BASE_URL}/partner/checkDuplicateCustomerLead`;
 const CREATE_CUSTOMER_URL = `${BASE_URL}/partner/create_customer`;
 
 const PARTNER_NAME = "Covermantra_API";
-const SECRET_KEY = "wEz\\b2/gOp5R%tD8";
+const SECRET_KEY = process.env.CASHE_SECRET_KEY || "wEz\\b2/gOp5R%tD8";
 
 const PINCODE_FILE_PATH = path.join(__dirname, "xlsx", "creditnow.xlsx");
 
 // --- SPEED & SAFETY TUNING ---
-const CONCURRENCY_LIMIT = 4; // 4 parallel workers (6 ya 8 tab karein jab error na aaye)
-const DELAY_MS = 300;        // Har lead ke baad chhota gap (API burst control ke liye)
+const CONCURRENCY_LIMIT = 4;
+const DELAY_MS = 300;
 const REQUEST_TIMEOUT = 25000;
 const MAX_RETRIES = 2;
 
@@ -129,6 +130,18 @@ function formatGenderCashe(genderStr) {
   return "Male";
 }
 
+function extractValidAadhaar(item = {}) {
+  const raw =
+    item.aadhaar ??
+    item.aadhar ??
+    item.aadhaar_no ??
+    item.aadhar_no ??
+    item.aadhaarNumber ??
+    "";
+  const digitsOnly = String(raw).replace(/\D/g, "");
+  return /^[2-9]\d{11}$/.test(digitsOnly) ? digitsOnly : null;
+}
+
 function shouldSkip(lead) {
   const required = ["phone", "pincode"];
   for (const field of required) {
@@ -167,27 +180,48 @@ async function postWithRetry(url, payload, retries = MAX_RETRIES) {
   }
 }
 
+async function markLeadStatus(leadCol, leadId, statusTag, apiEntry = null) {
+  if (!leadId) return;
+
+  const updateDoc = {
+    $addToSet: {
+      processed: `${LENDER_NAME}: ${statusTag}`,
+    },
+  };
+
+  if (SAVE_ON_LEAD && apiEntry) {
+    updateDoc.$push = {
+      RefArr: {
+        name: LENDER_NAME,
+        createdAt: new Date(),
+      },
+      apiResponse: {
+        name: LENDER_NAME,
+        ...apiEntry,
+        createdAt: new Date(),
+      },
+    };
+  }
+
+  await leadCol.updateOne({ _id: leadId }, updateDoc);
+}
+
 async function processLead(item, leadCol, responseCol) {
   currentActiveRequests++;
   const mobile = item.phone || item.mobile || item.contact || "";
   log("INFO", `🟢 [START] Lead: ${mobile} | Active: ${currentActiveRequests}`);
 
-  const skipReason = shouldSkip(item);
-  if (skipReason) {
-    log("WARN", `Skipped lead ${mobile} due to: ${skipReason}`);
-    if (item._id) {
-      await leadCol.updateOne(
-        { _id: item._id },
-        { $addToSet: { processed: `${LENDER_NAME}: skipped_${skipReason}` } }
-      );
-    }
-    currentActiveRequests--;
-    return false;
-  }
-
-  const email = item.email || "test@gmail.com";
-
   try {
+    const skipReason = shouldSkip(item);
+    if (skipReason) {
+      log("WARN", `Skipped lead ${mobile} due to: ${skipReason}`);
+      await markLeadStatus(leadCol, item._id, `skipped_${skipReason}`);
+      log("INFO", `🔴 [END-SKIPPED] Lead: ${mobile} | Active: ${currentActiveRequests - 1}`);
+      return false;
+    }
+
+    const email = item.email || "test@gmail.com";
+
     // 1. Check Duplicate Lead API
     const duplicatePayload = {
       partner_name: PARTNER_NAME,
@@ -205,26 +239,72 @@ async function processLead(item, leadCol, responseCol) {
         phone: mobile,
         name: item.name || "",
         pan: item.pan || "",
-        status: "NOT_ELIGIBLE_OR_DUPLICATE",
+        status: "NOT_ELIGIBLE",
         api_response: casheResponseObj,
         createdAt: new Date().toISOString().slice(0, 10),
       });
 
-      await leadCol.updateOne(
-        { _id: item._id },
-        { $addToSet: { processed: `${LENDER_NAME}: NOT_ELIGIBLE` } }
-      );
-
-      currentActiveRequests--;
-      log("INFO", `🔴 [END-NOT_ELIGIBLE] Lead: ${mobile} | Active: ${currentActiveRequests}`);
+      await markLeadStatus(leadCol, item._id, "NOT_ELIGIBLE", casheResponseObj);
+      log("INFO", `🔴 [END-NOT_ELIGIBLE] Lead: ${mobile} | Active: ${currentActiveRequests - 1}`);
       return false;
     }
 
-    // 2. Create Customer API
+    // 2. Create Customer API (omit Aadhaar fields when not present/valid)
     const { firstName, lastName } = parseName(item.name);
     const formattedDob = formatDOBCasheDDMMYYYY(item.dob);
     const loanAmt = String(item.loanAmount || 50000);
-    const userAadhaar = String(item.aadhaar || "[Aadhaar Redacted]");
+    const validAadhaar = extractValidAadhaar(item);
+
+    const personalInfo = {
+      "First Name": firstName,
+      "Last Name": lastName,
+      DOB: formattedDob,
+      Gender: formatGenderCashe(item.gender),
+      "Address Line 1": String(item.address || item.completeaddress || "Main Road"),
+      "Address Line 2": String(item.addressLine2 || "Ambadi"),
+      "Landmark (Address Line 3)": String(item.landmark || "Near HDFC"),
+      Pincode: String(item.pincode || "125055"),
+      City: String(item.city || "Fatehabad"),
+      State: String(item.state || "HARYANA").toUpperCase(),
+      "Type of Accommodation": String(item.accommodationType || "Own"),
+      PAN: String(item.pan || "ABCDE1234F").toUpperCase(),
+      "Highest Qualification": String(item.qualification || "Postgraduate"),
+      residing_with: String(item.residingWith || "Family"),
+      number_of_years_at_current_address: String(item.yearsAtAddress || "More than five years"),
+      marital_status: String(item.maritalStatus || "Married"),
+      spouse_employment_status: String(item.spouseEmployment || "Employed"),
+      number_of_kids: String(item.kidsCount || "One"),
+    };
+
+    if (validAadhaar) {
+      personalInfo.Aadhaar = validAadhaar;
+    }
+
+    const ekycCustomer = {
+      poa: {
+        co: String(item.poaCo || "S/O: Parent Name"),
+        street: String(item.poaStreet || "Main Street"),
+        house: String(item.poaHouse || "House 1"),
+        lm: String(item.poaLm || "Near Park"),
+        vtc: String(item.poaVtc || "City Center"),
+        subdist: String(item.poaSubdist || "District Sub"),
+        dist: String(item.city || "Fatehabad"),
+        state: String(item.state || "HARYANA").toUpperCase(),
+        pc: String(item.pincode || "125055"),
+        po: String(item.poaPo || "Main Post Office"),
+      },
+      name: `${firstName} ${lastName}`,
+      dob: formattedDob,
+      gender: formatGenderShort(item.gender),
+      "compressed-address": String(
+        item.compressedAddress ||
+          `${item.address || item.completeaddress || ""}, ${item.city || ""}\n${item.pincode || ""}`
+      ),
+    };
+
+    if (validAadhaar) {
+      ekycCustomer.aadhar_no = validAadhaar;
+    }
 
     const createPayload = {
       partner_name: PARTNER_NAME,
@@ -232,27 +312,7 @@ async function processLead(item, leadCol, responseCol) {
       applicant_id: String(item.applicant_id || "234"),
       loan_amount: loanAmt,
       product_type_name: String(item.product_type_name || "CASHe_90"),
-      "Personal Information": {
-        "First Name": firstName,
-        "Last Name": lastName,
-        DOB: formattedDob,
-        Gender: formatGenderCashe(item.gender),
-        "Address Line 1": String(item.address || "Main Road"),
-        "Address Line 2": String(item.addressLine2 || "Ambadi"),
-        "Landmark (Address Line 3)": String(item.landmark || "Near HDFC"),
-        Pincode: String(item.pincode || "125055"),
-        City: String(item.city || "Fatehabad"),
-        State: String(item.state || "HARYANA").toUpperCase(),
-        "Type of Accommodation": String(item.accommodationType || "Own"),
-        PAN: String(item.pan || "ABCDE1234F").toUpperCase(),
-        Aadhaar: userAadhaar,
-        "Highest Qualification": String(item.qualification || "Postgraduate"),
-        residing_with: String(item.residingWith || "Family"),
-        number_of_years_at_current_address: String(item.yearsAtAddress || "More than five years"),
-        marital_status: String(item.maritalStatus || "Married"),
-        spouse_employment_status: String(item.spouseEmployment || "Employed"),
-        number_of_kids: String(item.kidsCount || "One"),
-      },
+      "Personal Information": personalInfo,
       "Applicant Information": {
         "Company Name": String(item.companyName || "TechCorp"),
         "Office Phone no": String(item.officePhone || "04023456789"),
@@ -288,50 +348,38 @@ async function processLead(item, leadCol, responseCol) {
         Mobile: mobile,
         "Email Id": email,
       },
-      "e-KYC Customer": {
-        poa: {
-          co: String(item.poaCo || "S/O: Parent Name"),
-          street: String(item.poaStreet || "Main Street"),
-          house: String(item.poaHouse || "House 1"),
-          lm: String(item.poaLm || "Near Park"),
-          vtc: String(item.poaVtc || "City Center"),
-          subdist: String(item.poaSubdist || "District Sub"),
-          dist: String(item.city || "Fatehabad"),
-          state: String(item.state || "HARYANA").toUpperCase(),
-          pc: String(item.pincode || "125055"),
-          po: String(item.poaPo || "Main Post Office"),
-        },
-        aadhar_no: userAadhaar,
-        name: `${firstName} ${lastName}`,
-        dob: formattedDob,
-        gender: formatGenderShort(item.gender),
-        "compressed-address": String(
-          item.compressedAddress || `${item.address || ""}, ${item.city || ""}\n${item.pincode || ""}`
-        ),
-      },
+      "e-KYC Customer": ekycCustomer,
     };
 
     const createRes = await postWithRetry(CREATE_CUSTOMER_URL, createPayload);
     const createData = createRes.data || {};
     casheResponseObj.CreateCustomer = createData;
 
+    const isSuccess =
+      String(createData?.status || "").toUpperCase() === "OK" ||
+      Number(createData?.statusCode) === 200;
+
     await responseCol.insertOne({
       phone: mobile,
       name: item.name || "",
       pan: item.pan || "",
-      status: "SUCCESS_PROCESSED",
+      status: isSuccess ? "SUCCESS_PROCESSED" : "FAILED_RESPONSE",
       api_response: casheResponseObj,
       createdAt: new Date().toISOString().slice(0, 10),
     });
 
-    await leadCol.updateOne(
-      { _id: item._id },
-      { $addToSet: { processed: `${LENDER_NAME}: SUCCESS` } }
+    await markLeadStatus(
+      leadCol,
+      item._id,
+      isSuccess ? "SUCCESS" : "FAILED_RESPONSE",
+      casheResponseObj
     );
 
-    currentActiveRequests--;
-    log("INFO", `🔴 [END-SUCCESS] Lead: ${mobile} | Active: ${currentActiveRequests}`);
-    return true;
+    log(
+      "INFO",
+      `🔴 [END-${isSuccess ? "SUCCESS" : "FAILED"}] Lead: ${mobile} | Active: ${currentActiveRequests - 1}`
+    );
+    return isSuccess;
   } catch (err) {
     const errData = err.response?.data || err.message;
     log("ERROR", `API Error for lead ${mobile}: ${JSON.stringify(errData)}`);
@@ -345,14 +393,11 @@ async function processLead(item, leadCol, responseCol) {
       createdAt: new Date().toISOString().slice(0, 10),
     });
 
-    await leadCol.updateOne(
-      { _id: item._id },
-      { $addToSet: { processed: `${LENDER_NAME}: ERROR` } }
-    );
-
-    currentActiveRequests--;
-    log("INFO", `🔴 [END-ERROR] Lead: ${mobile} | Active: ${currentActiveRequests}`);
+    await markLeadStatus(leadCol, item._id, "ERROR", { error: errData });
+    log("INFO", `🔴 [END-ERROR] Lead: ${mobile} | Active: ${currentActiveRequests - 1}`);
     return false;
+  } finally {
+    currentActiveRequests = Math.max(0, currentActiveRequests - 1);
   }
 }
 
@@ -360,7 +405,7 @@ async function workerLoop(workerId, leadCol, responseCol) {
   const query = {
     $or: [
       { processed: { $exists: false } },
-      { processed: { $not: { $regex: new RegExp(LENDER_NAME, "i") } } },
+      { processed: { $not: { $regex: new RegExp(`^${LENDER_NAME}:`, "i") } } },
     ],
   };
 
@@ -410,7 +455,6 @@ async function main() {
     const leadCol = db.collection(LEAD_COLLECTION);
     const responseCol = db.collection(RESPONSE_COLLECTION);
 
-    // Ensure index on `processed` speeds up queue queries on large collections
     await leadCol.createIndex({ processed: 1 }).catch(() => {});
 
     const workers = [];
