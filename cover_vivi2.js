@@ -5,16 +5,16 @@ require("dotenv").config();
 const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
-const LEAD_COLLECTION = "keshvadb";
+const LEAD_COLLECTION = "keshva";
 const RESPONSE_COLLECTION = "cover_vivi";
 
-const BASE_URL = process.env.VIVIFI_BASE_URL || "https://stageapi.finextqa.xyz:443";
+const BASE_URL = (process.env.VIVIFI_BASE_URL || "https://stageapi.finextqa.xyz:443").replace(/\/+$/, "");
 const ACCESS_TOKEN_URL = `${BASE_URL}/api/AccessToken/Post`;
 const DEDUPE_API_URL = `${BASE_URL}/api/LeadCustomer/PostDedupeLead`;
 const SUBMIT_API_URL = `${BASE_URL}/api/LeadCustomer/PostLeadCustomerV1`;
 
-const USERNAME = process.env.VIVIFI_USERNAME || "YOUR_USERNAME";
-const PASSWORD = process.env.VIVIFI_PASSWORD || "YOUR_PASSWORD";
+const USERNAME = process.env.VIVIFI_USERNAME;
+const PASSWORD = process.env.VIVIFI_PASSWORD;
 const CAMPAIGN_ID = Number(process.env.VIVIFI_CAMPAIGN_ID || 9192300);
 const LENDER_NAME = "vivifi";
 
@@ -25,11 +25,12 @@ const BATCH_SIZE = 300;
 const MAX_WORKERS = 7;
 const REQUEST_TIMEOUT = 30000; // ms
 const BATCH_DELAY = 1000; // ms
+const TOKEN_RETRY_DELAY = 15000; // ms when token request fails (e.g. 403/401/5xx)
 
 // --- TOKEN REFRESH CONTROL STATE --- //
 let cachedToken = null;
 let tokenExpiryTime = null;
-const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // 110 mins (token validity ~2 hrs)
+const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // 110 minutes (token validity ~2 hours)
 
 // ---------------- LOGGING ---------------- //
 
@@ -176,6 +177,10 @@ function shouldSkip(lead) {
   return false;
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 // ---------------- TOKEN MANAGEMENT ---------------- //
 
 async function getAccessToken(forceRefresh = false) {
@@ -185,22 +190,38 @@ async function getAccessToken(forceRefresh = false) {
     return cachedToken;
   }
 
+  if (!USERNAME || !PASSWORD) {
+    throw new Error("Missing VIVIFI_USERNAME or VIVIFI_PASSWORD in environment variables");
+  }
+
   log(
     "INFO",
     cachedToken ? "🔄 Refreshing Vivifi Access Token..." : "🔑 Fetching Initial Vivifi Access Token..."
   );
 
-  const res = await axios.post(
-    ACCESS_TOKEN_URL,
-    { UserName: USERNAME, Password: PASSWORD },
-    { headers: { "Content-Type": "application/json" }, timeout: REQUEST_TIMEOUT }
-  );
+  try {
+    const res = await axios.post(
+      ACCESS_TOKEN_URL,
+      { UserName: USERNAME, Password: PASSWORD },
+      { headers: { "Content-Type": "application/json" }, timeout: REQUEST_TIMEOUT }
+    );
 
-  cachedToken = res.data?.Message;
-  tokenExpiryTime = Date.now() + REFRESH_INTERVAL_MS;
+    const token = res.data?.Message;
+    if (!token) {
+      throw new Error(`AccessToken missing in response: ${JSON.stringify(res.data)}`);
+    }
 
-  log("INFO", "✅ Vivifi Access Token cached.");
-  return cachedToken;
+    cachedToken = token;
+    tokenExpiryTime = Date.now() + REFRESH_INTERVAL_MS;
+
+    log("INFO", "✅ Vivifi Access Token cached.");
+    return cachedToken;
+  } catch (err) {
+    const status = err.response?.status || "NO_STATUS";
+    const body = err.response?.data ? JSON.stringify(err.response.data) : err.message;
+    log("ERROR", `Token request failed [HTTP ${status}] URL=${ACCESS_TOKEN_URL} User=${USERNAME}: ${body}`);
+    throw err;
+  }
 }
 
 function parseErrorMessage(err) {
@@ -296,10 +317,24 @@ async function sendLead(lead, initialToken) {
 
   // STEP 1: DEDUPE CHECK
   try {
-    const dedupeRes = await axios.post(DEDUPE_API_URL, dedupePayload, {
-      headers: { "Content-Type": "application/json", AccessToken: token },
-      timeout: REQUEST_TIMEOUT,
-    });
+    let dedupeRes;
+    try {
+      dedupeRes = await axios.post(DEDUPE_API_URL, dedupePayload, {
+        headers: { "Content-Type": "application/json", AccessToken: token },
+        timeout: REQUEST_TIMEOUT,
+      });
+    } catch (firstDedupeErr) {
+      const parsedErr = parseErrorMessage(firstDedupeErr);
+      if (firstDedupeErr.response?.status === 401 && parsedErr?.ReasonCode === 22) {
+        token = await getAccessToken(true);
+        dedupeRes = await axios.post(DEDUPE_API_URL, dedupePayload, {
+          headers: { "Content-Type": "application/json", AccessToken: token },
+          timeout: REQUEST_TIMEOUT,
+        });
+      } else {
+        throw firstDedupeErr;
+      }
+    }
 
     dedupeStatus = dedupeRes.status;
     dedupeResponse = dedupeRes.data;
@@ -427,15 +462,27 @@ async function runWithConcurrencyLimit(items, limit, fn) {
 }
 
 async function processBatch(batch) {
-  const token = await getAccessToken();
+  let token = null;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      token = await getAccessToken(attempt > 1);
+      break;
+    } catch (err) {
+      if (attempt === 3) {
+        log("ERROR", `Skipping batch of ${batch.length} leads after 3 token failures. Waiting ${TOKEN_RETRY_DELAY}ms...`);
+        await sleep(TOKEN_RETRY_DELAY);
+        return 0;
+      }
+      log("WARN", `Token attempt ${attempt} failed, retrying in ${TOKEN_RETRY_DELAY}ms...`);
+      await sleep(TOKEN_RETRY_DELAY);
+    }
+  }
+
   return runWithConcurrencyLimit(batch, MAX_WORKERS, (lead) => sendLead(lead, token));
 }
 
 // ---------------- MAIN PROCESS ---------------- //
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 async function processLeads() {
   log("INFO", "🔍 Fetching unprocessed leads from MongoDB...");
