@@ -27,8 +27,8 @@ const SECRET_KEY = process.env.CASHE_SECRET_KEY || "wEz\\b2/gOp5R%tD8";
 const PINCODE_FILE_PATH = path.join(__dirname, "xlsx", "creditnow.xlsx");
 
 // --- SPEED & SAFETY TUNING ---
-const CONCURRENCY_LIMIT = 4;
-const DELAY_MS = 300;
+const CONCURRENCY_LIMIT = 4; // 4 parallel workers (6 ya 8 tab karein jab error na aaye)
+const DELAY_MS = 300;        // Har lead ke baad chhota gap (API burst control ke liye)
 const REQUEST_TIMEOUT = 25000;
 const MAX_RETRIES = 2;
 
@@ -193,12 +193,12 @@ async function markLeadStatus(leadCol, leadId, statusTag, apiEntry = null) {
     updateDoc.$push = {
       RefArr: {
         name: LENDER_NAME,
-        createdAt: new Date(),
+        createdAt: new Date().toISOString(),
       },
       apiResponse: {
         name: LENDER_NAME,
         ...apiEntry,
-        createdAt: new Date(),
+        createdAt: new Date().toISOString(),
       },
     };
   }
@@ -216,7 +216,7 @@ async function processLead(item, leadCol, responseCol) {
     if (skipReason) {
       log("WARN", `Skipped lead ${mobile} due to: ${skipReason}`);
       await markLeadStatus(leadCol, item._id, `skipped_${skipReason}`);
-      log("INFO", `🔴 [END-SKIPPED] Lead: ${mobile} | Active: ${currentActiveRequests - 1}`);
+      log("INFO", `🔴 [END-SKIPPED] Lead: ${mobile} | Active: ${Math.max(0, currentActiveRequests - 1)}`);
       return false;
     }
 
@@ -245,11 +245,11 @@ async function processLead(item, leadCol, responseCol) {
       });
 
       await markLeadStatus(leadCol, item._id, "NOT_ELIGIBLE", casheResponseObj);
-      log("INFO", `🔴 [END-NOT_ELIGIBLE] Lead: ${mobile} | Active: ${currentActiveRequests - 1}`);
+      log("INFO", `🔴 [END-NOT_ELIGIBLE] Lead: ${mobile} | Active: ${Math.max(0, currentActiveRequests - 1)}`);
       return false;
     }
 
-    // 2. Create Customer API (omit Aadhaar fields when not present/valid)
+    // 2. Create Customer API
     const { firstName, lastName } = parseName(item.name);
     const formattedDob = formatDOBCasheDDMMYYYY(item.dob);
     const loanAmt = String(item.loanAmount || 50000);
@@ -356,7 +356,7 @@ async function processLead(item, leadCol, responseCol) {
     casheResponseObj.CreateCustomer = createData;
 
     const isSuccess =
-      String(createData?.status || "").toUpperCase() === "OK" ||
+      String(createData?.status || "").toUpperCase() === "OK" &&
       Number(createData?.statusCode) === 200;
 
     await responseCol.insertOne({
@@ -377,7 +377,7 @@ async function processLead(item, leadCol, responseCol) {
 
     log(
       "INFO",
-      `🔴 [END-${isSuccess ? "SUCCESS" : "FAILED"}] Lead: ${mobile} | Active: ${currentActiveRequests - 1}`
+      `🔴 [END-${isSuccess ? "SUCCESS" : "FAILED"}] Lead: ${mobile} | Active: ${Math.max(0, currentActiveRequests - 1)}`
     );
     return isSuccess;
   } catch (err) {
@@ -394,7 +394,7 @@ async function processLead(item, leadCol, responseCol) {
     });
 
     await markLeadStatus(leadCol, item._id, "ERROR", { error: errData });
-    log("INFO", `🔴 [END-ERROR] Lead: ${mobile} | Active: ${currentActiveRequests - 1}`);
+    log("INFO", `🔴 [END-ERROR] Lead: ${mobile} | Active: ${Math.max(0, currentActiveRequests - 1)}`);
     return false;
   } finally {
     currentActiveRequests = Math.max(0, currentActiveRequests - 1);
