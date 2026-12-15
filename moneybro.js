@@ -15,7 +15,7 @@ const MONGO_URI =
   process.env.MONGO_URI ||
   'mongodb://localhost:27017';
 const DB_NAME = process.env.DB_NAME || 'coverloop';
-const LEAD_COLLECTION = process.env.LEAD_COLLECTION || 'keshvadb';
+const LEAD_COLLECTION = process.env.LEAD_COLLECTION || 'vishal';
 const RESPONSE_COLLECTION =
   process.env.MONEYBRO_RESPONSE_COLLECTION || 'moneybro_responses';
 
