@@ -17,7 +17,7 @@ const LENDER_NAME = "cashe";
 const SAVE_ON_LEAD = true;
 
 // --- ELIGIBILITY RULES ---
-const REQUIRED_EMPLOYMENT_TYPE = "SALARIED";
+const REQUIRED_EMPLOYMENT_TYPE = "Salaried";
 const MIN_MONTHLY_INCOME = 25000;
 const MIN_AGE = 21;
 const MAX_AGE = 55;
