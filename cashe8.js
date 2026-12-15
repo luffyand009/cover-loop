@@ -17,7 +17,7 @@ const LENDER_NAME = "cashe";
 const SAVE_ON_LEAD = true;
 
 // --- ELIGIBILITY RULES ---
-const REQUIRED_EMPLOYMENT_TYPE = "Salaried";
+const REQUIRED_EMPLOYMENT_TYPE = "SALARIED";
 const MIN_MONTHLY_INCOME = 25000;
 const MIN_AGE = 21;
 const MAX_AGE = 55;
@@ -111,7 +111,6 @@ function parseName(fullName = "") {
 function parseDateSafe(dobStr) {
   if (!dobStr) return null;
 
-  // Handle DD-MM-YYYY or DD/MM/YYYY strings explicitly so month/day don't swap
   if (typeof dobStr === "string") {
     const ddmmyyyy = dobStr.trim().match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
     if (ddmmyyyy) {
@@ -170,7 +169,8 @@ function parseMonthlyIncome(lead = {}) {
 
 function normalizeEmploymentType(lead = {}) {
   const raw = String(
-    lead.employmentType ??
+    lead.employment ??
+      lead.employmentType ??
       lead.employment_type ??
       lead.occupationType ??
       lead.occupation ??
@@ -214,36 +214,47 @@ function extractValidAadhaar(item = {}) {
   return /^[2-9]\d{11}$/.test(digitsOnly) ? digitsOnly : null;
 }
 
-function shouldSkip(lead) {
+function evaluateSkip(lead) {
   const mobile = lead.phone || lead.mobile || lead.contact || "";
-  if (!mobile || !lead.pincode) {
-    return "MISSING_REQUIRED_FIELD";
-  }
-
-  const leadPincode = String(lead.pincode).trim();
-  if (allowedPincodes.size > 0 && !allowedPincodes.has(leadPincode)) {
-    return "EXCLUDED_PINCODE";
-  }
-
+  const leadPincode = String(lead.pincode || "").trim();
   const empType = normalizeEmploymentType(lead);
-  if (empType.toUpperCase() !== REQUIRED_EMPLOYMENT_TYPE) {
-    return "NON_SALARIED";
-  }
-
   const monthlyIncome = parseMonthlyIncome(lead);
-  if (Number.isNaN(monthlyIncome) || monthlyIncome < MIN_MONTHLY_INCOME) {
-    return "INCOME_BELOW_25000";
-  }
-
   const age = calculateAgeFromDOB(lead.dob);
-  if (age === null) {
-    return "INVALID_OR_MISSING_DOB";
-  }
-  if (age < MIN_AGE || age > MAX_AGE) {
-    return "AGE_OUT_OF_RANGE_21_55";
+
+  const meta = {
+    empType,
+    rawEmployment: lead.employment ?? lead.employmentType ?? "",
+    monthlyIncome,
+    age,
+    dob: lead.dob ?? "",
+    pincode: leadPincode,
+  };
+
+  if (!mobile || !leadPincode) {
+    return { reason: "MISSING_REQUIRED_FIELD", meta };
   }
 
-  return false;
+  if (allowedPincodes.size > 0 && !allowedPincodes.has(leadPincode)) {
+    return { reason: "EXCLUDED_PINCODE", meta };
+  }
+
+  if (empType.toUpperCase() !== REQUIRED_EMPLOYMENT_TYPE) {
+    return { reason: "NON_SALARIED", meta };
+  }
+
+  if (Number.isNaN(monthlyIncome) || monthlyIncome < MIN_MONTHLY_INCOME) {
+    return { reason: "INCOME_BELOW_25000", meta };
+  }
+
+  if (age === null) {
+    return { reason: "INVALID_OR_MISSING_DOB", meta };
+  }
+
+  if (age < MIN_AGE || age > MAX_AGE) {
+    return { reason: "AGE_OUT_OF_RANGE_21_55", meta };
+  }
+
+  return null;
 }
 
 async function postWithRetry(url, payload, retries = MAX_RETRIES) {
@@ -302,10 +313,13 @@ async function processLead(item, leadCol, responseCol) {
   log("INFO", `🟢 [START] Lead: ${mobile} | Active: ${currentActiveRequests}`);
 
   try {
-    const skipReason = shouldSkip(item);
-    if (skipReason) {
-      log("WARN", `Skipped lead ${mobile} due to: ${skipReason}`);
-      await markLeadStatus(leadCol, item._id, `skipped_${skipReason}`);
+    const skipResult = evaluateSkip(item);
+    if (skipResult) {
+      log(
+        "WARN",
+        `Skipped lead ${mobile} due to: ${skipResult.reason} | ${JSON.stringify(skipResult.meta)}`
+      );
+      await markLeadStatus(leadCol, item._id, `skipped_${skipResult.reason}`);
       return false;
     }
 
