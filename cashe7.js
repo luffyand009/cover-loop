@@ -16,6 +16,12 @@ const RESPONSE_COLLECTION = "cashe_responses4";
 const LENDER_NAME = "cashe";
 const SAVE_ON_LEAD = true;
 
+// --- ELIGIBILITY RULES ---
+const REQUIRED_EMPLOYMENT_TYPE = "SALARIED";
+const MIN_MONTHLY_INCOME = 25000;
+const MIN_AGE = 21;
+const MAX_AGE = 55;
+
 // CASHe API URLs & Credentials
 const BASE_URL = "https://partners.cashe.co.in";
 const DUPLICATE_CHECK_URL = `${BASE_URL}/partner/checkDuplicateCustomerLead`;
@@ -24,7 +30,7 @@ const CREATE_CUSTOMER_URL = `${BASE_URL}/partner/create_customer`;
 const PARTNER_NAME = "Covermantra_API";
 const SECRET_KEY = process.env.CASHE_SECRET_KEY || "wEz\\b2/gOp5R%tD8";
 
-const PINCODE_FILE_PATH = path.join(__dirname, "xlsx", "creditnow.xlsx");
+const PINCODE_FILE_PATH = path.join(__dirname, "xlsx", "cashe.xlsx");
 
 // --- SPEED & SAFETY TUNING ---
 const CONCURRENCY_LIMIT = 4; // 4 parallel workers (6 ya 8 tab karein jab error na aaye)
@@ -102,14 +108,80 @@ function parseName(fullName = "") {
   return { firstName, lastName };
 }
 
-function formatDOBCasheDDMMYYYY(dobStr) {
-  if (!dobStr) return "14-02-1989";
+function parseDateSafe(dobStr) {
+  if (!dobStr) return null;
+
+  // Handle DD-MM-YYYY or DD/MM/YYYY strings explicitly so month/day don't swap
+  if (typeof dobStr === "string") {
+    const ddmmyyyy = dobStr.trim().match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (ddmmyyyy) {
+      const day = Number(ddmmyyyy[1]);
+      const month = Number(ddmmyyyy[2]);
+      const year = Number(ddmmyyyy[3]);
+      const parsed = new Date(year, month - 1, day);
+      if (
+        !isNaN(parsed.getTime()) &&
+        parsed.getFullYear() === year &&
+        parsed.getMonth() === month - 1 &&
+        parsed.getDate() === day
+      ) {
+        return parsed;
+      }
+    }
+  }
+
   const date = new Date(dobStr);
-  if (isNaN(date.getTime())) return "14-02-1989";
+  return isNaN(date.getTime()) ? null : date;
+}
+
+function calculateAgeFromDOB(dobStr, referenceDate = new Date()) {
+  const dob = parseDateSafe(dobStr);
+  if (!dob) return null;
+
+  let age = referenceDate.getFullYear() - dob.getFullYear();
+  const monthDiff = referenceDate.getMonth() - dob.getMonth();
+  const dayDiff = referenceDate.getDate() - dob.getDate();
+
+  if (monthDiff < 0 || (monthDiff === 0 && dayDiff < 0)) {
+    age--;
+  }
+  return age;
+}
+
+function formatDOBCasheDDMMYYYY(dobStr) {
+  const date = parseDateSafe(dobStr);
+  if (!date) return "14-02-1989";
   const dd = String(date.getDate()).padStart(2, "0");
   const mm = String(date.getMonth() + 1).padStart(2, "0");
   const yyyy = date.getFullYear();
   return `${dd}-${mm}-${yyyy}`;
+}
+
+function parseMonthlyIncome(lead = {}) {
+  const raw =
+    lead.income ??
+    lead.monthlyIncome ??
+    lead.monthly_income ??
+    lead.salary ??
+    "";
+  const numeric = Number(String(raw).replace(/[^0-9.]/g, ""));
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : NaN;
+}
+
+function normalizeEmploymentType(lead = {}) {
+  const raw = String(
+    lead.employmentType ??
+      lead.employment_type ??
+      lead.occupationType ??
+      lead.occupation ??
+      ""
+  )
+    .trim()
+    .toUpperCase();
+
+  if (raw.includes("SALARI")) return "Salaried";
+  if (raw.includes("SELF")) return "Self-Employed";
+  return raw;
 }
 
 function formatGenderShort(genderStr) {
@@ -143,14 +215,32 @@ function extractValidAadhaar(item = {}) {
 }
 
 function shouldSkip(lead) {
-  const required = ["phone", "pincode"];
-  for (const field of required) {
-    if (!lead[field]) return "MISSING_REQUIRED_FIELD";
+  const mobile = lead.phone || lead.mobile || lead.contact || "";
+  if (!mobile || !lead.pincode) {
+    return "MISSING_REQUIRED_FIELD";
   }
 
-  const leadPincode = String(lead.pincode || "").trim();
+  const leadPincode = String(lead.pincode).trim();
   if (allowedPincodes.size > 0 && !allowedPincodes.has(leadPincode)) {
     return "EXCLUDED_PINCODE";
+  }
+
+  const empType = normalizeEmploymentType(lead);
+  if (empType.toUpperCase() !== REQUIRED_EMPLOYMENT_TYPE) {
+    return "NON_SALARIED";
+  }
+
+  const monthlyIncome = parseMonthlyIncome(lead);
+  if (Number.isNaN(monthlyIncome) || monthlyIncome < MIN_MONTHLY_INCOME) {
+    return "INCOME_BELOW_25000";
+  }
+
+  const age = calculateAgeFromDOB(lead.dob);
+  if (age === null) {
+    return "INVALID_OR_MISSING_DOB";
+  }
+  if (age < MIN_AGE || age > MAX_AGE) {
+    return "AGE_OUT_OF_RANGE_21_55";
   }
 
   return false;
@@ -216,7 +306,6 @@ async function processLead(item, leadCol, responseCol) {
     if (skipReason) {
       log("WARN", `Skipped lead ${mobile} due to: ${skipReason}`);
       await markLeadStatus(leadCol, item._id, `skipped_${skipReason}`);
-      log("INFO", `🔴 [END-SKIPPED] Lead: ${mobile} | Active: ${Math.max(0, currentActiveRequests - 1)}`);
       return false;
     }
 
@@ -245,13 +334,13 @@ async function processLead(item, leadCol, responseCol) {
       });
 
       await markLeadStatus(leadCol, item._id, "NOT_ELIGIBLE", casheResponseObj);
-      log("INFO", `🔴 [END-NOT_ELIGIBLE] Lead: ${mobile} | Active: ${Math.max(0, currentActiveRequests - 1)}`);
       return false;
     }
 
     // 2. Create Customer API
     const { firstName, lastName } = parseName(item.name);
     const formattedDob = formatDOBCasheDDMMYYYY(item.dob);
+    const monthlyIncome = parseMonthlyIncome(item);
     const loanAmt = String(item.loanAmount || 50000);
     const validAadhaar = extractValidAadhaar(item);
 
@@ -317,7 +406,7 @@ async function processLead(item, leadCol, responseCol) {
         "Company Name": String(item.companyName || "TechCorp"),
         "Office Phone no": String(item.officePhone || "04023456789"),
         Designation: String(item.designation || "Supervisor"),
-        "Monthly Income": String(item.income || "35000"),
+        "Monthly Income": String(monthlyIncome),
         "Number of Years in Current Work": String(item.yearsInWork || "5"),
         "Official Email": String(item.officialEmail || email),
         "Office Address 1": String(item.officeAddress1 || "Sakinaka"),
@@ -327,7 +416,7 @@ async function processLead(item, leadCol, responseCol) {
         "Office City": String(item.officeCity || "Adilabad"),
         "Office State": String(item.officeState || "TELANGANA"),
         "Working Since": String(item.workingSince || "29-07-2019"),
-        "Employment Type": String(item.employmentType || "Salaried"),
+        "Employment Type": "Salaried",
         "Salary ReceivedTypeId": String(item.salaryReceivedTypeId || "1"),
         work_sector: String(item.workSector || "Information Technology"),
         job_function: String(item.jobFunction || "IT and Engineering"),
@@ -375,10 +464,6 @@ async function processLead(item, leadCol, responseCol) {
       casheResponseObj
     );
 
-    log(
-      "INFO",
-      `🔴 [END-${isSuccess ? "SUCCESS" : "FAILED"}] Lead: ${mobile} | Active: ${Math.max(0, currentActiveRequests - 1)}`
-    );
     return isSuccess;
   } catch (err) {
     const errData = err.response?.data || err.message;
@@ -394,19 +479,18 @@ async function processLead(item, leadCol, responseCol) {
     });
 
     await markLeadStatus(leadCol, item._id, "ERROR", { error: errData });
-    log("INFO", `🔴 [END-ERROR] Lead: ${mobile} | Active: ${Math.max(0, currentActiveRequests - 1)}`);
     return false;
   } finally {
     currentActiveRequests = Math.max(0, currentActiveRequests - 1);
+    log("INFO", `🔴 [END] Lead: ${mobile} | Active: ${currentActiveRequests}`);
   }
 }
 
 async function workerLoop(workerId, leadCol, responseCol) {
   const query = {
-    $or: [
-      { processed: { $exists: false } },
-      { processed: { $not: { $regex: new RegExp(`^${LENDER_NAME}:`, "i") } } },
-    ],
+    processed: {
+      $not: { $regex: new RegExp(`^${LENDER_NAME}:`, "i") },
+    },
   };
 
   const lockUpdate = {
