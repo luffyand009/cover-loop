@@ -5,8 +5,8 @@ require("dotenv").config();
 const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
-const LEAD_COLLECTION = "keshvadb";
-const RESPONSE_COLLECTION = "cover_vivi";
+const LEAD_COLLECTION = "keshva";
+const RESPONSE_COLLECTION = "cover_vivi2";
 
 const ACCESS_TOKEN_URL =
   process.env.FLEX_ACCESS_TOKEN_URL ||
