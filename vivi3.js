@@ -5,13 +5,12 @@ require("dotenv").config();
 const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
-const LEAD_COLLECTION = "keshva";
-const RESPONSE_COLLECTION = "cover_vivi3";
+const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "keshvadb";
+const RESPONSE_COLLECTION = process.env.RESPONSE_COLLECTION || "cover_vivi";
 
-// Base host: Stage ke liye https://stageapi.finextqa.xyz:443 ya prod host jo Vivifi confirm kare
+// ⚠️ Production aane par Vivifi se confirmed live base URL set karein
 const BASE_URL =
   process.env.VIVIFI_BASE_URL || "https://stageapi.finextqa.xyz:443";
-
 const ACCESS_TOKEN_URL =
   process.env.VIVIFI_ACCESS_TOKEN_URL || `${BASE_URL}/api/AccessToken/Post`;
 const DEDUPE_API_URL =
@@ -24,11 +23,11 @@ const SUBMIT_API_URL =
 const USERNAME = process.env.VIVIFI_USERNAME || "CoverMantra";
 const PASSWORD = process.env.VIVIFI_PASSWORD || "u?41DDBD5g3y=(";
 const CAMPAIGN_ID = Number(process.env.VIVIFI_CAMPAIGN_ID || 9192300);
-const LENDER_NAME = "flexsalary";
+const LENDER_NAME = process.env.VIVIFI_LENDER_NAME || "cover";
 
 // ------------ CONTROL ------------ //
 
-const MAX_LEADS = 10; // Change to 5000000 after verifying test run
+const MAX_LEADS = Number(process.env.MAX_LEADS || 10); // Test ke baad 5000000 kar sakte hain
 const BATCH_SIZE = 300;
 const MAX_WORKERS = 7;
 const REQUEST_TIMEOUT = 30000; // ms
@@ -38,7 +37,7 @@ const BATCH_DELAY = 1000; // ms
 let cachedToken = null;
 let tokenExpiryTime = null;
 let tokenPromise = null;
-const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // 110 minutes in milliseconds
+const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // Token 2 hours valid hota hai, 110 min par refresh
 
 // ---------------- LOGGING ---------------- //
 
@@ -76,11 +75,7 @@ function splitName(doc) {
 
   const parts = nameStr.split(/\s+/);
   const first = parts[0] || "NA";
-  let last = parts.length > 1 ? parts.slice(1).join(" ") : "";
-
-  if (!last) {
-    last = "NA";
-  }
+  const last = parts.length > 1 ? parts.slice(1).join(" ") : "NA";
 
   return [first, last];
 }
@@ -108,7 +103,6 @@ function formatDob(dob) {
       { regex: /^(\d{2})-(\d{2})-(\d{4})$/, order: ["d", "m", "y"] },
       { regex: /^(\d{4})\/(\d{2})\/(\d{2})$/, order: ["y", "m", "d"] },
       { regex: /^(\d{2})\/(\d{2})\/(\d{4})$/, order: ["d", "m", "y"] },
-      { regex: /^(\d{2})\/(\d{2})\/(\d{4})$/, order: ["m", "d", "y"] },
     ];
 
     for (const fmt of formats) {
@@ -124,47 +118,60 @@ function formatDob(dob) {
       const month = +parts.m;
       const day = +parts.d;
 
-      return `${String(day).padStart(2, "0")}/${String(month).padStart(2, "0")}/${year}`;
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        return `${pad2(day)}/${pad2(month)}/${year}`;
+      }
     }
   }
 
   return null;
 }
 
+function isValidEmail(email) {
+  if (!email || typeof email !== "string") return false;
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.toUpperCase() === "NA") return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+}
+
 function mapGender(gender) {
-  const map = { male: 0, female: 1, other: 2 };
-  return map[(gender || "").toLowerCase()] ?? 0;
+  const map = { male: 0, female: 1, other: 2, others: 2 };
+  return map[(gender || "").toString().trim().toLowerCase()] ?? 0;
 }
 
 function mapIncomeType(emp) {
-  return emp && emp.toLowerCase() === "self employed" ? 2 : 6;
+  const val = (emp || "").toString().trim().toLowerCase();
+  if (val === "self employed" || val === "self-employed" || val === "selfemployed") {
+    return 2;
+  }
+  return 6; // Salaried
 }
 
-// Detailed shouldSkip logic
 function shouldSkip(lead) {
-  const required = ["phone", "pan", "dob", "gender", "name", "pincode"];
+  const required = ["phone", "pan", "dob", "gender", "name", "email"];
   for (const field of required) {
-    if (!lead[field]) return `MISSING_REQUIRED_FIELD_${field.toUpperCase()}`;
+    if (!lead[field]) return `MISSING_${field.toUpperCase()}`;
   }
 
-  const pin = String(lead.pincode).trim();
-  if (!/^\d{6}$/.test(pin)) return "INVALID_PINCODE";
-
+  if (!isValidEmail(lead.email)) return "INVALID_EMAIL";
   if (formatDob(lead.dob) === null) return "INVALID_DOB";
 
+  const phoneStr = String(lead.phone).replace(/\D/g, "").slice(-10);
+  if (!/^\d{10}$/.test(phoneStr)) return "INVALID_PHONE";
+
+  const panStr = String(lead.pan).trim().toUpperCase();
+  if (!/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/.test(panStr)) return "INVALID_PAN";
+
   if (lead.processed && Array.isArray(lead.processed)) {
-    const hasAlreadyProcessed = lead.processed.some((lender) =>
-      String(lender).toLowerCase().startsWith(LENDER_NAME.toLowerCase())
+    const alreadyDone = lead.processed.some((entry) =>
+      String(entry).toLowerCase().startsWith(`${LENDER_NAME.toLowerCase()}:`) ||
+      String(entry).toLowerCase() === LENDER_NAME.toLowerCase()
     );
-    if (hasAlreadyProcessed) return "ALREADY_PROCESSED";
+    if (alreadyDone) return "ALREADY_PROCESSED";
   }
 
-  const emp = (lead.employment || "").trim().toLowerCase();
-  if (
-    emp === "self employed" ||
-    emp === "selfemployed" ||
-    emp === "self-employed"
-  ) {
+  const emp = (lead.employment || "").toString().trim().toLowerCase();
+  if (emp === "self employed" || emp === "self-employed" || emp === "selfemployed") {
     return "SELF_EMPLOYED";
   }
   if (emp !== "salaried") return "INVALID_EMPLOYMENT";
@@ -172,7 +179,7 @@ function shouldSkip(lead) {
   const incomeVal = parseFloat(lead.income || 0);
   if (isNaN(incomeVal) || incomeVal < 25000) return "LOW_INCOME";
 
-  const state = (lead.state || "").trim().toLowerCase();
+  const state = (lead.state || "").toString().trim().toLowerCase();
   const isJK =
     state.includes("jammu") ||
     state.includes("kashmir") ||
@@ -189,24 +196,17 @@ function shouldSkip(lead) {
     "tripura",
     "sikkim",
   ];
-  const isNorthEast = northEastStates.includes(state);
-
-  if (isJK || isNorthEast) return "EXCLUDED_STATE";
+  if (isJK || northEastStates.includes(state)) return "EXCLUDED_STATE";
 
   return false;
 }
 
-// ---------------- TOKEN MANAGEMENT WITH AUTO REFRESH ---------------- //
+// ---------------- TOKEN MANAGEMENT ---------------- //
 
 async function getAccessToken(forceRefresh = false) {
-  const currentTime = Date.now();
+  const now = Date.now();
 
-  if (
-    !forceRefresh &&
-    cachedToken &&
-    tokenExpiryTime &&
-    currentTime < tokenExpiryTime
-  ) {
+  if (!forceRefresh && cachedToken && tokenExpiryTime && now < tokenExpiryTime) {
     return cachedToken;
   }
 
@@ -219,9 +219,9 @@ async function getAccessToken(forceRefresh = false) {
       log(
         "INFO",
         forceRefresh
-          ? "🔄 401 received or forced refresh. Fetching new Access Token..."
+          ? "🔄 401 received. Fetching fresh Access Token..."
           : cachedToken
-            ? "🔄 Token expired (110 mins reached). Refreshing Access Token..."
+            ? "🔄 Refreshing Access Token..."
             : "🔑 Fetching Initial Access Token..."
       );
 
@@ -236,15 +236,12 @@ async function getAccessToken(forceRefresh = false) {
 
       const token = res.data?.Message;
       if (!token) {
-        throw new Error(
-          `AccessToken missing in response: ${JSON.stringify(res.data)}`
-        );
+        throw new Error(`AccessToken missing in response: ${JSON.stringify(res.data)}`);
       }
 
       cachedToken = token;
       tokenExpiryTime = Date.now() + REFRESH_INTERVAL_MS;
-
-      log("INFO", "✅ New Access Token generated and cached successfully.");
+      log("INFO", "✅ Access Token cached successfully.");
       return cachedToken;
     } finally {
       tokenPromise = null;
@@ -259,19 +256,29 @@ async function getAccessToken(forceRefresh = false) {
 function buildPayload(doc, leadReferenceId = "") {
   const [first, last] = splitName(doc);
   const dobFormatted = formatDob(doc.dob);
+  const phoneClean = String(doc.phone).replace(/\D/g, "").slice(-10);
+  const panClean = String(doc.pan).trim().toUpperCase();
 
   const personalDetails = {
     FirstName: first,
     LastName: last,
-    Email: doc.email || "NA",
-    PhoneNumber: String(doc.phone).trim(),
+    Email: doc.email.trim(),
+    PhoneNumber: phoneClean,
     DateOfBirth: dobFormatted,
     Gender: mapGender(doc.gender),
-    PanNumber: String(doc.pan).trim().toUpperCase(),
+    PanNumber: panClean,
   };
 
+  // Step 2 (PostLeadCustomerV1) mein LeadReferenceID bhejna mandatory hai
   if (leadReferenceId) {
     personalDetails.LeadReferenceID = leadReferenceId;
+  }
+
+  const addressDetails = {
+    ResidenceType: 1,
+  };
+  if (doc.pincode && /^\d{6}$/.test(String(doc.pincode).trim())) {
+    addressDetails.PinCode = String(doc.pincode).trim();
   }
 
   return {
@@ -280,10 +287,7 @@ function buildPayload(doc, leadReferenceId = "") {
       IsMobile: false,
     },
     PersonalDetails: personalDetails,
-    CustomerAddressDetails: {
-      ResidenceType: 1,
-      PinCode: String(doc.pincode).trim(),
-    },
+    CustomerAddressDetails: addressDetails,
     CustomerIncomeDetails: {
       IncomeType: mapIncomeType(doc.employment),
       GrossIncome: parseFloat(doc.income || 0),
@@ -294,8 +298,29 @@ function buildPayload(doc, leadReferenceId = "") {
   };
 }
 
-function parseSubmitOutcome(submitData) {
+function normalizeErrorPayload(axiosError) {
+  if (axiosError.response) {
+    let data = axiosError.response.data;
+    // 401 mein Message ke andar JSON string aa sakti hai
+    if (axiosError.response.status === 401 && typeof data?.Message === "string") {
+      try {
+        data = JSON.parse(data.Message);
+      } catch (_) {}
+    }
+    return { status: axiosError.response.status, data };
+  }
+  if (axiosError.request) {
+    return {
+      status: 0,
+      data: { error: "No response received from Vivifi API (Timeout/Network)" },
+    };
+  }
+  return { status: 0, data: { error: axiosError.message } };
+}
+
+function parseSubmitArrayResponse(submitData) {
   let accepted = false;
+  let declined = false;
   let redirectionUrl = null;
   let message = null;
 
@@ -305,11 +330,15 @@ function parseSubmitOutcome(submitData) {
         message = item.Message || null;
         if (
           item.ReasonCode === 0 ||
-          String(item.Message || "")
-            .toLowerCase()
-            .includes("accepted")
+          String(item.Message || "").toLowerCase().includes("accepted")
         ) {
           accepted = true;
+        }
+        if (
+          item.ReasonCode === 20 ||
+          String(item.Message || "").toLowerCase().includes("declined")
+        ) {
+          declined = true;
         }
       }
       if (item?.Type === "RedirectionUrl" && item.Message) {
@@ -318,12 +347,12 @@ function parseSubmitOutcome(submitData) {
     }
   }
 
-  return { accepted, redirectionUrl, message };
+  return { accepted, declined, redirectionUrl, message };
 }
 
-// ---------------- API CALL HELPER WITH 401 RETRY ---------------- //
+// ---------------- API CALL WITH 401 RETRY ---------------- //
 
-async function postWithTokenRetry(url, payload, leadName, stepLabel, attempt = 1) {
+async function postVivifi(url, payload, leadName, stepName, attempt = 1) {
   const token = await getAccessToken();
   const headers = {
     "Content-Type": "application/json",
@@ -338,47 +367,24 @@ async function postWithTokenRetry(url, payload, leadName, stepLabel, attempt = 1
     return { ok: true, status: res.status, data: res.data };
   } catch (axiosError) {
     if (axiosError.response?.status === 401 && attempt === 1) {
-      log(
-        "WARN",
-        `401 Unauthorized on ${stepLabel} for ${leadName}. Refreshing token & retrying...`
-      );
+      log("WARN", `401 on ${stepName} for ${leadName}. Refreshing token & retrying...`);
       cachedToken = null;
       await getAccessToken(true);
-      return postWithTokenRetry(url, payload, leadName, stepLabel, 2);
+      return postVivifi(url, payload, leadName, stepName, 2);
     }
-
-    if (axiosError.response) {
-      return {
-        ok: false,
-        status: axiosError.response.status,
-        data: axiosError.response.data,
-      };
-    }
-
-    if (axiosError.request) {
-      return {
-        ok: false,
-        status: null,
-        data: { error: "No response received from Vivifi API (Timeout/Network)" },
-      };
-    }
-
-    return {
-      ok: false,
-      status: null,
-      data: { error: axiosError.message },
-    };
+    const err = normalizeErrorPayload(axiosError);
+    return { ok: false, status: err.status, data: err.data };
   }
 }
 
 // ---------------- WORKER (2-STEP: DEDUPE -> SUBMIT) ---------------- //
 
 async function sendLead(lead) {
-  log("INFO", `Processing 2-step flow for: ${lead.name}`);
+  log("INFO", `Processing lead: ${lead.name}`);
 
   // Step 1: PostDedupeLead
   const dedupePayload = buildPayload(lead);
-  const dedupeRes = await postWithTokenRetry(
+  const dedupeRes = await postVivifi(
     DEDUPE_API_URL,
     dedupePayload,
     lead.name,
@@ -393,27 +399,29 @@ async function sendLead(lead) {
   let redirectionUrl = null;
   let submitMessage = null;
 
-  // Step 2: PostLeadCustomerV1 only when dedupe passes (DecisionCode 10 or 30) and LeadReferenceID is present
-  const dedupePassed =
+  // Step 2: PostLeadCustomerV1 sirf jab dedupe pass ho (DecisionCode 10 ya 30) aur LeadReferenceID mile
+  const canSubmit =
     dedupeRes.ok &&
     (decisionCode === 10 || decisionCode === 30) &&
     Boolean(leadReferenceId);
 
-  if (dedupePassed) {
+  if (canSubmit) {
     const submitPayload = buildPayload(lead, leadReferenceId);
-    submitRes = await postWithTokenRetry(
+    submitRes = await postVivifi(
       SUBMIT_API_URL,
       submitPayload,
       lead.name,
       "PostLeadCustomerV1"
     );
 
-    const parsed = parseSubmitOutcome(submitRes.data);
+    const parsed = parseSubmitArrayResponse(submitRes.data);
     redirectionUrl = parsed.redirectionUrl;
     submitMessage = parsed.message;
 
     if (submitRes.status === 201 && parsed.accepted) {
       finalStatus = "ACCEPTED";
+    } else if (parsed.declined) {
+      finalStatus = "DECLINED";
     } else {
       finalStatus = "REJECTED";
     }
@@ -423,17 +431,18 @@ async function sendLead(lead) {
 
   const nowIso = new Date().toISOString();
 
-  // 1. Response collection log
   try {
     await responseCol.insertOne({
+      lender: LENDER_NAME,
       phone: lead.phone,
       pan: lead.pan,
+      email: lead.email,
       name: lead.name,
       status: finalStatus,
       decision_code: decisionCode ?? null,
       lead_reference_id: leadReferenceId || null,
-      redirection_url: redirectionUrl,
       submit_message: submitMessage,
+      redirection_url: redirectionUrl,
       dedupe_response: dedupeRes.data,
       submit_response: submitRes ? submitRes.data : null,
       createdAt: nowIso.slice(0, 10),
@@ -442,7 +451,6 @@ async function sendLead(lead) {
     log("ERROR", `Failed to insert log in responseCol: ${dbError.message}`);
   }
 
-  // 2. keshva mein processed + refer.flexsalary update
   try {
     await leadCol.updateOne(
       { _id: lead._id },
@@ -455,8 +463,8 @@ async function sendLead(lead) {
             status: finalStatus,
             decisionCode: decisionCode ?? null,
             leadReferenceId: leadReferenceId || null,
-            redirectionUrl,
             submitMessage,
+            redirectionUrl,
             dedupe: {
               ok: dedupeRes.ok,
               httpStatus: dedupeRes.status,
@@ -475,10 +483,7 @@ async function sendLead(lead) {
       }
     );
   } catch (dbError) {
-    log(
-      "ERROR",
-      `Failed to update refer/processed in leadCol: ${dbError.message}`
-    );
+    log("ERROR", `Failed to update refer.${LENDER_NAME} in leadCol: ${dbError.message}`);
   }
 }
 
@@ -491,14 +496,11 @@ async function runWithConcurrencyLimit(items, limit, fn) {
   async function worker() {
     while (nextIndex < items.length) {
       const currentIndex = nextIndex++;
+      if (currentIndex >= items.length) break;
 
-      if (currentIndex >= items.length) {
-        break;
-      }
-
-      const currentItem = items[currentIndex];
+      const item = items[currentIndex];
       try {
-        await fn(currentItem);
+        await fn(item);
         successCount++;
       } catch (e) {
         log("ERROR", `FAILED → ${e.message}`);
@@ -507,16 +509,12 @@ async function runWithConcurrencyLimit(items, limit, fn) {
   }
 
   const workerCount = Math.min(limit, items.length);
-  const workers = Array.from({ length: workerCount }, () => worker());
-
-  await Promise.all(workers);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return successCount;
 }
 
 async function processBatch(batch) {
-  return runWithConcurrencyLimit(batch, MAX_WORKERS, (lead) =>
-    sendLead(lead)
-  );
+  return runWithConcurrencyLimit(batch, MAX_WORKERS, (lead) => sendLead(lead));
 }
 
 // ---------------- MAIN PROCESS ---------------- //
@@ -526,12 +524,16 @@ function sleep(ms) {
 }
 
 async function processLeads() {
-  log("INFO", "🔍 Fetching unprocessed leads from MongoDB...");
+  log("INFO", `🔍 Fetching unprocessed leads from ${LEAD_COLLECTION}...`);
 
   const query = {
     $or: [
       { processed: { $exists: false } },
-      { processed: { $regex: "^((?!flexsalary).)*$", $options: "i" } },
+      {
+        processed: {
+          $not: { $regex: `^${LENDER_NAME}`, $options: "i" },
+        },
+      },
     ],
   };
 
@@ -592,7 +594,7 @@ async function processLeads() {
     batch.push(lead);
 
     if (batch.length === BATCH_SIZE) {
-      log("INFO", `🚀 Processing batch of ${batch.length} leads to API...`);
+      log("INFO", `🚀 Processing batch of ${batch.length} leads...`);
       processed += await processBatch(batch);
       batch = [];
       await sleep(BATCH_DELAY);
@@ -600,7 +602,7 @@ async function processLeads() {
   }
 
   if (batch.length) {
-    log("INFO", `🚀 Processing final batch of ${batch.length} leads to API...`);
+    log("INFO", `🚀 Processing final batch of ${batch.length} leads...`);
     processed += await processBatch(batch);
   }
 
@@ -611,7 +613,7 @@ async function processLeads() {
 
   log("INFO", "----- SUMMARY -----");
   log("INFO", `TOTAL UNPROCESSED FETCHED : ${total}`);
-  log("INFO", `PROCESSED (API SENT)      : ${processed}`);
+  log("INFO", `PROCESSED (API ATTEMPTS)  : ${processed}`);
   log("INFO", `TOTAL SKIPPED (UPDATED DB): ${skipped}`);
   if (skipped > 0) {
     log("INFO", `SKIP BREAKDOWN            : ${JSON.stringify(skipCounts)}`);
