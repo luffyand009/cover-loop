@@ -6,7 +6,7 @@ const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
 const LEAD_COLLECTION = "keshva";
-const RESPONSE_COLLECTION = "cover_vivi2";
+const RESPONSE_COLLECTION = "cover_vivi3";
 
 // Base host: Stage ke liye https://stageapi.finextqa.xyz:443 ya prod host jo Vivifi confirm kare
 const BASE_URL =
