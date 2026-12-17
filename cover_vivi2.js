@@ -5,42 +5,40 @@ require("dotenv").config();
 const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
-const LEAD_COLLECTION = "keshva";
+const LEAD_COLLECTION = "keshvadb";
 const RESPONSE_COLLECTION = "cover_vivi";
 
-const BASE_URL = (process.env.VIVIFI_BASE_URL || "https://stageapi.finextqa.xyz:443").replace(/\/+$/, "");
-const ACCESS_TOKEN_URL = process.env.ACCESS_TOKEN_URL || `${BASE_URL}/api/AccessToken/Post`;
-const DEDUPE_API_URL = process.env.DEDUPE_API_URL || `${BASE_URL}/api/LeadCustomer/PostDedupeLead`;
-const SUBMIT_API_URL = process.env.SUBMIT_API_URL || `${BASE_URL}/api/LeadCustomer/PostLeadCustomerV1`;
+const ACCESS_TOKEN_URL =
+  process.env.FLEX_ACCESS_TOKEN_URL ||
+  "https://api.flexsalary.com/apiv1/api/AccessToken/Post";
+const LEAD_API_URL =
+  process.env.FLEX_LEAD_API_URL ||
+  "https://api.flexsalary.com/apiv1/api/LeadCustomer/Post";
 
-const USERNAME = process.env.VIVIFI_USERNAME || "";
-const PASSWORD = process.env.VIVIFI_PASSWORD || "";
-const CAMPAIGN_ID = Number(process.env.VIVIFI_CAMPAIGN_ID || 9192300);
-const LENDER_NAME = process.env.LENDER_NAME || "vivifi";
+const USERNAME = process.env.FLEX_USERNAME || "CoverMantra";
+const PASSWORD = process.env.FLEX_PASSWORD || "u?41DDBD5g3y=(";
+const CAMPAIGN_ID = Number(process.env.FLEX_CAMPAIGN_ID || 9192300);
+const LENDER_NAME = "flexsalary";
 
 // ------------ CONTROL ------------ //
 
-const MAX_LEADS = 5000000;
+const MAX_LEADS = 10; // Change to 5000000 after verifying test run
 const BATCH_SIZE = 300;
 const MAX_WORKERS = 7;
 const REQUEST_TIMEOUT = 30000; // ms
 const BATCH_DELAY = 1000; // ms
-const TOKEN_RETRY_DELAY = 15000; // ms
 
 // --- TOKEN REFRESH CONTROL STATE --- //
 let cachedToken = null;
 let tokenExpiryTime = null;
-const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // 110 minutes (token valid for ~2 hours)
+let tokenPromise = null; // Prevents multiple workers from refreshing token at once
+const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // 110 minutes in milliseconds
 
 // ---------------- LOGGING ---------------- //
 
 function log(level, message) {
   const timestamp = new Date().toISOString();
   console.log(`${timestamp} - ${level} - ${message}`);
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ---------------- MONGO ---------------- //
@@ -72,7 +70,11 @@ function splitName(doc) {
 
   const parts = nameStr.split(/\s+/);
   const first = parts[0] || "NA";
-  const last = parts.length > 1 ? parts.slice(1).join(" ") : "NA";
+  let last = parts.length > 1 ? parts.slice(1).join(" ") : "";
+
+  if (!last) {
+    last = "NA";
+  }
 
   return [first, last];
 }
@@ -90,6 +92,7 @@ function formatDob(dob) {
 
   if (typeof dob === "string") {
     dob = dob.trim();
+
     if (dob.includes("T")) {
       dob = dob.split("T")[0];
     }
@@ -99,6 +102,7 @@ function formatDob(dob) {
       { regex: /^(\d{2})-(\d{2})-(\d{4})$/, order: ["d", "m", "y"] },
       { regex: /^(\d{4})\/(\d{2})\/(\d{2})$/, order: ["y", "m", "d"] },
       { regex: /^(\d{2})\/(\d{2})\/(\d{4})$/, order: ["d", "m", "y"] },
+      { regex: /^(\d{2})\/(\d{2})\/(\d{4})$/, order: ["m", "d", "y"] },
     ];
 
     for (const fmt of formats) {
@@ -114,7 +118,7 @@ function formatDob(dob) {
       const month = +parts.m;
       const day = +parts.d;
 
-      return `${pad2(day)}/${pad2(month)}/${year}`;
+      return `${String(day).padStart(2, "0")}/${String(month).padStart(2, "0")}/${year}`;
     }
   }
 
@@ -122,41 +126,52 @@ function formatDob(dob) {
 }
 
 function mapGender(gender) {
-  const map = { male: 0, female: 1, other: 2, others: 2 };
+  const map = { male: 0, female: 1, other: 2 };
   return map[(gender || "").toLowerCase()] ?? 0;
 }
 
 function mapIncomeType(emp) {
-  const normalized = (emp || "").trim().toLowerCase();
-  if (normalized === "self employed" || normalized === "self-employed" || normalized === "selfemployed") {
-    return 2;
-  }
-  return 6; // Salaried
+  return emp && emp.toLowerCase() === "self employed" ? 2 : 6;
 }
 
+// Detailed shouldSkip logic
 function shouldSkip(lead) {
-  const required = ["phone", "pan", "dob", "gender", "name"];
+  // 1. Basic required fields check
+  const required = ["phone", "pan", "dob", "gender", "name", "pincode"];
   for (const field of required) {
     if (!lead[field]) return "MISSING_REQUIRED_FIELD";
   }
+
+  // Pincode 6-digit validation
+  const pin = String(lead.pincode).trim();
+  if (!/^\d{6}$/.test(pin)) return "INVALID_PINCODE";
+
   if (formatDob(lead.dob) === null) return "INVALID_DOB";
 
+  // 2. Check if already processed
   if (lead.processed && Array.isArray(lead.processed)) {
-    const hasAlreadyProcessed = lead.processed.some((entry) =>
-      String(entry).toLowerCase().startsWith(LENDER_NAME.toLowerCase())
+    const hasAlreadyProcessed = lead.processed.some((lender) =>
+      String(lender).toLowerCase().startsWith(LENDER_NAME.toLowerCase())
     );
     if (hasAlreadyProcessed) return "ALREADY_PROCESSED";
   }
 
+  // 3. Employment Validation
   const emp = (lead.employment || "").trim().toLowerCase();
-  if (emp === "self employed" || emp === "selfemployed" || emp === "self-employed") {
+  if (
+    emp === "self employed" ||
+    emp === "selfemployed" ||
+    emp === "self-employed"
+  ) {
     return "SELF_EMPLOYED";
   }
   if (emp !== "salaried") return "INVALID_EMPLOYMENT";
 
+  // 4. Income Validation
   const incomeVal = parseFloat(lead.income || 0);
   if (isNaN(incomeVal) || incomeVal < 25000) return "LOW_INCOME";
 
+  // 5. State Exclusions
   const state = (lead.state || "").trim().toLowerCase();
   const isJK =
     state.includes("jammu") ||
@@ -181,225 +196,153 @@ function shouldSkip(lead) {
   return false;
 }
 
-// ---------------- TOKEN MANAGEMENT ---------------- //
+// ---------------- TOKEN MANAGEMENT WITH AUTO REFRESH ---------------- //
 
 async function getAccessToken(forceRefresh = false) {
   const currentTime = Date.now();
 
-  if (!forceRefresh && cachedToken && tokenExpiryTime && currentTime < tokenExpiryTime) {
+  if (
+    !forceRefresh &&
+    cachedToken &&
+    tokenExpiryTime &&
+    currentTime < tokenExpiryTime
+  ) {
     return cachedToken;
   }
 
-  if (!USERNAME || !PASSWORD) {
-    throw new Error("VIVIFI_USERNAME or VIVIFI_PASSWORD missing in environment");
+  // Deduplicate concurrent refresh calls
+  if (tokenPromise) {
+    return tokenPromise;
   }
 
-  log(
-    "INFO",
-    cachedToken ? "🔄 Refreshing Vivifi Access Token..." : "🔑 Fetching Initial Vivifi Access Token..."
-  );
-
-  try {
-    const res = await axios.post(
-      ACCESS_TOKEN_URL,
-      { UserName: USERNAME, Password: PASSWORD },
-      { headers: { "Content-Type": "application/json" }, timeout: REQUEST_TIMEOUT }
-    );
-
-    const token = res.data?.Message;
-    if (!token) {
-      throw new Error(`AccessToken missing in response: ${JSON.stringify(res.data)}`);
-    }
-
-    cachedToken = token;
-    tokenExpiryTime = Date.now() + REFRESH_INTERVAL_MS;
-
-    log("INFO", "✅ Vivifi Access Token cached successfully.");
-    return cachedToken;
-  } catch (err) {
-    const status = err.response?.status || "NO_STATUS";
-    const body = err.response?.data ? JSON.stringify(err.response.data) : err.message;
-    log("ERROR", `Token request failed [HTTP ${status}] URL=${ACCESS_TOKEN_URL} User=${USERNAME}: ${body}`);
-    throw err;
-  }
-}
-
-function parseErrorMessage(err) {
-  const raw = err?.response?.data;
-  if (raw && typeof raw.Message === "string") {
+  tokenPromise = (async () => {
     try {
-      return JSON.parse(raw.Message);
-    } catch (_) {
-      return raw;
+      log(
+        "INFO",
+        forceRefresh
+          ? "🔄 401 received or forced refresh. Fetching new Access Token..."
+          : cachedToken
+            ? "🔄 Token expired (110 mins reached). Refreshing Access Token..."
+            : "🔑 Fetching Initial Access Token..."
+      );
+
+      const res = await axios.post(
+        ACCESS_TOKEN_URL,
+        { UserName: USERNAME, Password: PASSWORD },
+        {
+          headers: { "Content-Type": "application/json" },
+          timeout: REQUEST_TIMEOUT,
+        }
+      );
+
+      const token = res.data?.Message;
+      if (!token) {
+        throw new Error(
+          `AccessToken missing in response: ${JSON.stringify(res.data)}`
+        );
+      }
+
+      cachedToken = token;
+      tokenExpiryTime = Date.now() + REFRESH_INTERVAL_MS;
+
+      log("INFO", "✅ New Access Token generated and cached successfully.");
+      return cachedToken;
+    } finally {
+      tokenPromise = null;
     }
-  }
-  return raw || { error: err.message || "Unknown error" };
+  })();
+
+  return tokenPromise;
 }
 
 // ---------------- PAYLOAD ---------------- //
 
-function buildPayload(doc, leadReferenceId = "") {
+function buildPayload(doc) {
   const [first, last] = splitName(doc);
   const dobFormatted = formatDob(doc.dob);
-
-  const personalDetails = {
-    FirstName: first,
-    LastName: last,
-    Email: doc.email || "NA",
-    PhoneNumber: String(doc.phone),
-    DateOfBirth: dobFormatted,
-    Gender: mapGender(doc.gender),
-    PanNumber: String(doc.pan).toUpperCase(),
-  };
-
-  if (leadReferenceId) {
-    personalDetails.LeadReferenceID = leadReferenceId;
-  }
-
-  const addressDetails = {
-    ResidenceType: 1,
-  };
-  if (doc.pincode) {
-    addressDetails.PinCode = String(doc.pincode);
-  }
 
   return {
     Campaign: {
       CampaignId: CAMPAIGN_ID,
       IsMobile: false,
     },
-    PersonalDetails: personalDetails,
-    CustomerAddressDetails: addressDetails,
+
+    PersonerDetails: {
+      FirstName: first,
+      LastName: last,
+      Email: doc.email || "NA",
+      PhoneNumber: doc.phone,
+      DateOfBirth: dobFormatted,
+      Gender: mapGender(doc.gender),
+      PanNumber: doc.pan,
+    },
+
+    CustomerAddressDetails: {
+      ResidenceType: 1,
+      PinCode: String(doc.pincode).trim(),
+    },
+
     CustomerIncomeDetails: {
       IncomeType: mapIncomeType(doc.employment),
       GrossIncome: parseFloat(doc.income || 0),
     },
+
     CustomerBankDetails: {
       AccountType: 10,
     },
   };
 }
 
-function extractSubmitOutcome(submitData) {
-  if (!Array.isArray(submitData)) {
-    return { outcome: "UNKNOWN", redirectionUrl: "" };
-  }
+// ---------------- WORKER ---------------- //
 
-  let redirectionUrl = "";
-  let messageText = "";
+async function sendLead(lead, attempt = 1) {
+  const token = await getAccessToken();
+  const headers = {
+    "Content-Type": "application/json",
+    AccessToken: token,
+  };
 
-  for (const item of submitData) {
-    if (item?.Type === "RedirectionUrl" && item?.Message) {
-      redirectionUrl = item.Message;
-    }
-    if (item?.Type === "Message" && item?.Message) {
-      messageText = item.Message;
-    }
-  }
+  const payload = buildPayload(lead);
+  log("INFO", `Sending payload for: ${lead.name} (attempt ${attempt})`);
 
-  if (messageText.toLowerCase().includes("accepted") || redirectionUrl) {
-    return { outcome: "ACCEPTED", redirectionUrl };
-  }
-  if (messageText.toLowerCase().includes("declined")) {
-    return { outcome: "DECLINED", redirectionUrl: "" };
-  }
+  let apiResponse;
+  let isSuccess = false;
 
-  return { outcome: messageText || "SUBMITTED", redirectionUrl };
-}
-
-// ---------------- 2-STEP WORKER ---------------- //
-
-async function sendLead(lead, initialToken) {
-  let token = initialToken;
-  const dedupePayload = buildPayload(lead);
-
-  let dedupeStatus = null;
-  let dedupeResponse = null;
-  let leadReferenceId = "";
-  let decisionCode = null;
-  let dedupePassed = false;
-
-  // STEP 1: DEDUPE CHECK
   try {
-    let dedupeRes;
-    try {
-      dedupeRes = await axios.post(DEDUPE_API_URL, dedupePayload, {
-        headers: { "Content-Type": "application/json", AccessToken: token },
-        timeout: REQUEST_TIMEOUT,
-      });
-    } catch (firstDedupeErr) {
-      const parsedErr = parseErrorMessage(firstDedupeErr);
-      if (firstDedupeErr.response?.status === 401 && parsedErr?.ReasonCode === 22) {
-        token = await getAccessToken(true);
-        dedupeRes = await axios.post(DEDUPE_API_URL, dedupePayload, {
-          headers: { "Content-Type": "application/json", AccessToken: token },
-          timeout: REQUEST_TIMEOUT,
-        });
-      } else {
-        throw firstDedupeErr;
-      }
+    const res = await axios.post(LEAD_API_URL, payload, {
+      headers,
+      timeout: REQUEST_TIMEOUT,
+    });
+    apiResponse = res.data;
+    isSuccess = true;
+  } catch (axiosError) {
+    // Auto-refresh token once on 401 Unauthorized
+    if (axiosError.response?.status === 401 && attempt === 1) {
+      log("WARN", `401 Unauthorized for ${lead.name}. Refreshing token & retrying...`);
+      cachedToken = null;
+      await getAccessToken(true);
+      return sendLead(lead, 2);
     }
 
-    dedupeStatus = dedupeRes.status;
-    dedupeResponse = dedupeRes.data;
-    leadReferenceId = dedupeResponse?.LeadReferenceID || "";
-    decisionCode = dedupeResponse?.DecisionCode ?? null;
+    isSuccess = false;
 
-    dedupePassed =
-      dedupeStatus === 200 &&
-      Boolean(leadReferenceId) &&
-      (decisionCode === 10 || decisionCode === 30);
-  } catch (err) {
-    dedupeStatus = err.response?.status || null;
-    dedupeResponse = parseErrorMessage(err);
-    leadReferenceId = err.response?.data?.LeadReferenceID || "";
-    decisionCode = err.response?.data?.DecisionCode ?? null;
-    log("WARN", `Dedupe failed [${dedupeStatus || "ERR"}] for ${lead.name}: ${JSON.stringify(dedupeResponse)}`);
-  }
-
-  let submitStatus = null;
-  let submitResponse = null;
-  let finalStatus = "DEDUPE_REJECTED_OR_FAILED";
-  let outcome = "NOT_SUBMITTED";
-  let redirectionUrl = "";
-
-  // STEP 2: SUBMIT LEAD ONLY IF DEDUPE PASSED
-  if (dedupePassed) {
-    const submitPayload = buildPayload(lead, leadReferenceId);
-
-    try {
-      let submitRes;
-      try {
-        submitRes = await axios.post(SUBMIT_API_URL, submitPayload, {
-          headers: { "Content-Type": "application/json", AccessToken: token },
-          timeout: REQUEST_TIMEOUT,
-        });
-      } catch (firstSubmitErr) {
-        const parsedErr = parseErrorMessage(firstSubmitErr);
-        if (firstSubmitErr.response?.status === 401 && parsedErr?.ReasonCode === 22) {
-          token = await getAccessToken(true);
-          submitRes = await axios.post(SUBMIT_API_URL, submitPayload, {
-            headers: { "Content-Type": "application/json", AccessToken: token },
-            timeout: REQUEST_TIMEOUT,
-          });
-        } else {
-          throw firstSubmitErr;
-        }
-      }
-
-      submitStatus = submitRes.status;
-      submitResponse = submitRes.data;
-      finalStatus = "SUBMITTED";
-
-      const parsedOutcome = extractSubmitOutcome(submitResponse);
-      outcome = parsedOutcome.outcome;
-      redirectionUrl = parsedOutcome.redirectionUrl;
-    } catch (err) {
-      submitStatus = err.response?.status || null;
-      submitResponse = parseErrorMessage(err);
-      finalStatus = "SUBMIT_FAILED";
-      outcome = "SUBMIT_ERROR";
-      log("WARN", `Submit failed [${submitStatus || "ERR"}] for ${lead.name}: ${JSON.stringify(submitResponse)}`);
+    if (axiosError.response) {
+      apiResponse = axiosError.response.data;
+      log(
+        "WARN",
+        `API Error [${axiosError.response.status}] for ${lead.name}: ${JSON.stringify(apiResponse)}`
+      );
+    } else if (axiosError.request) {
+      apiResponse = {
+        error: "No response received from lender API (Timeout/Network)",
+      };
+      log("ERROR", `Network Timeout/No Response for ${lead.name}`);
+    } else {
+      apiResponse = { error: axiosError.message };
+      log(
+        "ERROR",
+        `Request Setup Error for ${lead.name}: ${axiosError.message}`
+      );
     }
   }
 
@@ -408,16 +351,8 @@ async function sendLead(lead, initialToken) {
       phone: lead.phone,
       pan: lead.pan,
       name: lead.name,
-      lead_reference_id: leadReferenceId || null,
-      decision_code: decisionCode,
-      dedupe_passed: dedupePassed,
-      dedupe_status: dedupeStatus,
-      dedupe_response: dedupeResponse,
-      submit_status: submitStatus,
-      submit_response: submitResponse,
-      outcome,
-      redirection_url: redirectionUrl || null,
-      status: finalStatus,
+      status: isSuccess ? "SUCCESS" : "FAILED",
+      api_response: apiResponse,
       createdAt: new Date().toISOString().slice(0, 10),
     });
   } catch (dbError) {
@@ -429,12 +364,15 @@ async function sendLead(lead, initialToken) {
       { _id: lead._id },
       {
         $addToSet: {
-          processed: `${LENDER_NAME}:${finalStatus.toLowerCase()}`,
+          processed: LENDER_NAME,
         },
       }
     );
   } catch (dbError) {
-    log("ERROR", `Failed to update processed status in leadCol: ${dbError.message}`);
+    log(
+      "ERROR",
+      `Failed to update processed status in leadCol: ${dbError.message}`
+    );
   }
 }
 
@@ -447,7 +385,10 @@ async function runWithConcurrencyLimit(items, limit, fn) {
   async function worker() {
     while (nextIndex < items.length) {
       const currentIndex = nextIndex++;
-      if (currentIndex >= items.length) break;
+
+      if (currentIndex >= items.length) {
+        break;
+      }
 
       const currentItem = items[currentIndex];
       try {
@@ -461,40 +402,31 @@ async function runWithConcurrencyLimit(items, limit, fn) {
 
   const workerCount = Math.min(limit, items.length);
   const workers = Array.from({ length: workerCount }, () => worker());
+
   await Promise.all(workers);
   return successCount;
 }
 
 async function processBatch(batch) {
-  let token = null;
-
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      token = await getAccessToken(attempt > 1);
-      break;
-    } catch (err) {
-      if (attempt === 3) {
-        log("ERROR", `Skipping batch of ${batch.length} leads after 3 token failures. Waiting ${TOKEN_RETRY_DELAY}ms...`);
-        await sleep(TOKEN_RETRY_DELAY);
-        return 0;
-      }
-      log("WARN", `Token attempt ${attempt} failed, retrying in ${TOKEN_RETRY_DELAY}ms...`);
-      await sleep(TOKEN_RETRY_DELAY);
-    }
-  }
-
-  return runWithConcurrencyLimit(batch, MAX_WORKERS, (lead) => sendLead(lead, token));
+  return runWithConcurrencyLimit(batch, MAX_WORKERS, (lead) =>
+    sendLead(lead)
+  );
 }
 
 // ---------------- MAIN PROCESS ---------------- //
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function processLeads() {
   log("INFO", "🔍 Fetching unprocessed leads from MongoDB...");
 
+  // Query jo 'flexsalary' se start hone wale kisi bhi status ko skip karegi
   const query = {
     $or: [
       { processed: { $exists: false } },
-      { processed: { $regex: `^((?!${LENDER_NAME}).)*$`, $options: "i" } },
+      { processed: { $regex: "^((?!flexsalary).)*$", $options: "i" } },
     ],
   };
 
@@ -510,16 +442,23 @@ async function processLeads() {
   for await (const lead of cursor) {
     total++;
 
+    // Scan Heartbeat Log (har 1,000 leads par)
     if (total % 1000 === 0) {
-      log("INFO", `Scanned ${total} records... (Queue for API: ${batch.length}, Total Skipped: ${skipped})`);
+      log(
+        "INFO",
+        `Scanned ${total} records... (Queue for API: ${batch.length}, Total Skipped: ${skipped})`
+      );
     }
 
     const skipReason = shouldSkip(lead);
 
     if (skipReason) {
+      // Agar pehle se processed hai, to wapas DB write nahi karenge
       if (skipReason === "ALREADY_PROCESSED") continue;
 
       skipped++;
+
+      // HAR REASON KO DEDICATED SKIP TAG SATH MONGO ME UPDATE KARENGE
       const skipTag = `${LENDER_NAME}: skipped_${skipReason}`;
 
       skippedBulkOps.push({
@@ -529,6 +468,7 @@ async function processLeads() {
         },
       });
 
+      // Bulk write batch size ke according execute hoga
       if (skippedBulkOps.length >= BATCH_SIZE) {
         await leadCol.bulkWrite(skippedBulkOps);
         skippedBulkOps = [];
@@ -540,18 +480,20 @@ async function processLeads() {
     batch.push(lead);
 
     if (batch.length === BATCH_SIZE) {
-      log("INFO", `🚀 Processing batch of ${batch.length} leads through dedupe + submit...`);
+      log("INFO", `🚀 Processing batch of ${batch.length} leads to API...`);
       processed += await processBatch(batch);
       batch = [];
       await sleep(BATCH_DELAY);
     }
   }
 
+  // Final remaining API batch
   if (batch.length) {
-    log("INFO", `🚀 Processing final batch of ${batch.length} leads through dedupe + submit...`);
+    log("INFO", `🚀 Processing final batch of ${batch.length} leads to API...`);
     processed += await processBatch(batch);
   }
 
+  // Final remaining Skipped DB updates
   if (skippedBulkOps.length > 0) {
     await leadCol.bulkWrite(skippedBulkOps);
     skippedBulkOps = [];
@@ -559,7 +501,7 @@ async function processLeads() {
 
   log("INFO", "----- SUMMARY -----");
   log("INFO", `TOTAL UNPROCESSED FETCHED : ${total}`);
-  log("INFO", `PROCESSED (ATTEMPTED)     : ${processed}`);
+  log("INFO", `PROCESSED (SUCCESS/API)   : ${processed}`);
   log("INFO", `TOTAL SKIPPED (UPDATED DB)  : ${skipped}`);
 }
 
