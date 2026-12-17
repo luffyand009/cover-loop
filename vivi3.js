@@ -6,7 +6,7 @@ const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
 const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "keshvadb";
-const RESPONSE_COLLECTION = process.env.RESPONSE_COLLECTION || "cover_vivi";
+const RESPONSE_COLLECTION = process.env.RESPONSE_COLLECTION || "cover_vivi4";
 
 // ⚠️ Production aane par Vivifi se confirmed live base URL set karein
 const BASE_URL =
