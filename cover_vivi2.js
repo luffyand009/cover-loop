@@ -31,7 +31,7 @@ const BATCH_DELAY = 1000; // ms
 // --- TOKEN REFRESH CONTROL STATE --- //
 let cachedToken = null;
 let tokenExpiryTime = null;
-let tokenPromise = null; // Prevents multiple workers from refreshing token at once
+let tokenPromise = null;
 const REFRESH_INTERVAL_MS = 110 * 60 * 1000; // 110 minutes in milliseconds
 
 // ---------------- LOGGING ---------------- //
@@ -134,12 +134,37 @@ function mapIncomeType(emp) {
   return emp && emp.toLowerCase() === "self employed" ? 2 : 6;
 }
 
+// Helper: API response se accept/reject determine karne ke liye
+function isLeadAccepted(apiResponse, httpSuccess) {
+  if (!httpSuccess || !apiResponse) return false;
+
+  // FlexSalary / Vivifi typical success indicators
+  if (apiResponse.ReasonCode === 0) return true;
+  if (apiResponse.IsSuccess === true || apiResponse.Success === true) return true;
+  if (String(apiResponse.Status || "").toLowerCase() === "accepted") return true;
+  if (String(apiResponse.Status || "").toLowerCase() === "success") return true;
+
+  // Agar HTTP 200 hai par koi error/reject keyword nahi hai
+  const msg = JSON.stringify(apiResponse).toLowerCase();
+  if (
+    msg.includes("reject") ||
+    msg.includes("fail") ||
+    msg.includes("error") ||
+    msg.includes("duplicate") ||
+    msg.includes("invalid")
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 // Detailed shouldSkip logic
 function shouldSkip(lead) {
   // 1. Basic required fields check
   const required = ["phone", "pan", "dob", "gender", "name", "pincode"];
   for (const field of required) {
-    if (!lead[field]) return "MISSING_REQUIRED_FIELD";
+    if (!lead[field]) return `MISSING_REQUIRED_FIELD_${field.toUpperCase()}`;
   }
 
   // Pincode 6-digit validation
@@ -210,7 +235,6 @@ async function getAccessToken(forceRefresh = false) {
     return cachedToken;
   }
 
-  // Deduplicate concurrent refresh calls
   if (tokenPromise) {
     return tokenPromise;
   }
@@ -306,7 +330,7 @@ async function sendLead(lead, attempt = 1) {
   log("INFO", `Sending payload for: ${lead.name} (attempt ${attempt})`);
 
   let apiResponse;
-  let isSuccess = false;
+  let httpSuccess = false;
 
   try {
     const res = await axios.post(LEAD_API_URL, payload, {
@@ -314,9 +338,8 @@ async function sendLead(lead, attempt = 1) {
       timeout: REQUEST_TIMEOUT,
     });
     apiResponse = res.data;
-    isSuccess = true;
+    httpSuccess = true;
   } catch (axiosError) {
-    // Auto-refresh token once on 401 Unauthorized
     if (axiosError.response?.status === 401 && attempt === 1) {
       log("WARN", `401 Unauthorized for ${lead.name}. Refreshing token & retrying...`);
       cachedToken = null;
@@ -324,7 +347,7 @@ async function sendLead(lead, attempt = 1) {
       return sendLead(lead, 2);
     }
 
-    isSuccess = false;
+    httpSuccess = false;
 
     if (axiosError.response) {
       apiResponse = axiosError.response.data;
@@ -346,32 +369,47 @@ async function sendLead(lead, attempt = 1) {
     }
   }
 
+  const accepted = isLeadAccepted(apiResponse, httpSuccess);
+  const referStatus = accepted ? "ACCEPTED" : "REJECTED";
+  const nowIso = new Date().toISOString();
+
+  // 1. Response collection log
   try {
     await responseCol.insertOne({
       phone: lead.phone,
       pan: lead.pan,
       name: lead.name,
-      status: isSuccess ? "SUCCESS" : "FAILED",
+      status: referStatus,
+      http_success: httpSuccess,
       api_response: apiResponse,
-      createdAt: new Date().toISOString().slice(0, 10),
+      createdAt: nowIso.slice(0, 10),
     });
   } catch (dbError) {
     log("ERROR", `Failed to insert log in responseCol: ${dbError.message}`);
   }
 
+  // 2. keshva mein processed + refer.flexsalary update
   try {
     await leadCol.updateOne(
       { _id: lead._id },
       {
         $addToSet: {
-          processed: LENDER_NAME,
+          processed: `${LENDER_NAME}: ${referStatus.toLowerCase()}`,
+        },
+        $set: {
+          [`refer.${LENDER_NAME}`]: {
+            status: referStatus,
+            http_success: httpSuccess,
+            response: apiResponse,
+            updatedAt: nowIso,
+          },
         },
       }
     );
   } catch (dbError) {
     log(
       "ERROR",
-      `Failed to update processed status in leadCol: ${dbError.message}`
+      `Failed to update refer/processed in leadCol: ${dbError.message}`
     );
   }
 }
@@ -422,7 +460,6 @@ function sleep(ms) {
 async function processLeads() {
   log("INFO", "🔍 Fetching unprocessed leads from MongoDB...");
 
-  // Query jo 'flexsalary' se start hone wale kisi bhi status ko skip karegi
   const query = {
     $or: [
       { processed: { $exists: false } },
@@ -435,6 +472,7 @@ async function processLeads() {
   let total = 0;
   let processed = 0;
   let skipped = 0;
+  const skipCounts = {};
 
   let batch = [];
   let skippedBulkOps = [];
@@ -442,7 +480,6 @@ async function processLeads() {
   for await (const lead of cursor) {
     total++;
 
-    // Scan Heartbeat Log (har 1,000 leads par)
     if (total % 1000 === 0) {
       log(
         "INFO",
@@ -453,22 +490,29 @@ async function processLeads() {
     const skipReason = shouldSkip(lead);
 
     if (skipReason) {
-      // Agar pehle se processed hai, to wapas DB write nahi karenge
       if (skipReason === "ALREADY_PROCESSED") continue;
 
       skipped++;
+      skipCounts[skipReason] = (skipCounts[skipReason] || 0) + 1;
 
-      // HAR REASON KO DEDICATED SKIP TAG SATH MONGO ME UPDATE KARENGE
       const skipTag = `${LENDER_NAME}: skipped_${skipReason}`;
 
       skippedBulkOps.push({
         updateOne: {
           filter: { _id: lead._id },
-          update: { $addToSet: { processed: skipTag } },
+          update: {
+            $addToSet: { processed: skipTag },
+            $set: {
+              [`refer.${LENDER_NAME}`]: {
+                status: "SKIPPED",
+                reason: skipReason,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          },
         },
       });
 
-      // Bulk write batch size ke according execute hoga
       if (skippedBulkOps.length >= BATCH_SIZE) {
         await leadCol.bulkWrite(skippedBulkOps);
         skippedBulkOps = [];
@@ -487,13 +531,11 @@ async function processLeads() {
     }
   }
 
-  // Final remaining API batch
   if (batch.length) {
     log("INFO", `🚀 Processing final batch of ${batch.length} leads to API...`);
     processed += await processBatch(batch);
   }
 
-  // Final remaining Skipped DB updates
   if (skippedBulkOps.length > 0) {
     await leadCol.bulkWrite(skippedBulkOps);
     skippedBulkOps = [];
@@ -501,8 +543,11 @@ async function processLeads() {
 
   log("INFO", "----- SUMMARY -----");
   log("INFO", `TOTAL UNPROCESSED FETCHED : ${total}`);
-  log("INFO", `PROCESSED (SUCCESS/API)   : ${processed}`);
-  log("INFO", `TOTAL SKIPPED (UPDATED DB)  : ${skipped}`);
+  log("INFO", `PROCESSED (API SENT)      : ${processed}`);
+  log("INFO", `TOTAL SKIPPED (UPDATED DB): ${skipped}`);
+  if (skipped > 0) {
+    log("INFO", `SKIP BREAKDOWN            : ${JSON.stringify(skipCounts)}`);
+  }
 }
 
 // ---------------- RUN ---------------- //
