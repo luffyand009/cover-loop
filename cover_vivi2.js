@@ -8,16 +8,22 @@ const DB_NAME = "coverloop";
 const LEAD_COLLECTION = "keshva";
 const RESPONSE_COLLECTION = "cover_vivi2";
 
-const ACCESS_TOKEN_URL =
-  process.env.FLEX_ACCESS_TOKEN_URL ||
-  "https://api.flexsalary.com/apiv1/api/AccessToken/Post";
-const LEAD_API_URL =
-  process.env.FLEX_LEAD_API_URL ||
-  "https://api.flexsalary.com/apiv1/api/LeadCustomer/Post";
+// Base host: Stage ke liye https://stageapi.finextqa.xyz:443 ya prod host jo Vivifi confirm kare
+const BASE_URL =
+  process.env.VIVIFI_BASE_URL || "https://stageapi.finextqa.xyz:443";
 
-const USERNAME = process.env.FLEX_USERNAME || "CoverMantra";
-const PASSWORD = process.env.FLEX_PASSWORD || "u?41DDBD5g3y=(";
-const CAMPAIGN_ID = Number(process.env.FLEX_CAMPAIGN_ID || 9192300);
+const ACCESS_TOKEN_URL =
+  process.env.VIVIFI_ACCESS_TOKEN_URL || `${BASE_URL}/api/AccessToken/Post`;
+const DEDUPE_API_URL =
+  process.env.VIVIFI_DEDUPE_API_URL ||
+  `${BASE_URL}/api/LeadCustomer/PostDedupeLead`;
+const SUBMIT_API_URL =
+  process.env.VIVIFI_SUBMIT_API_URL ||
+  `${BASE_URL}/api/LeadCustomer/PostLeadCustomerV1`;
+
+const USERNAME = process.env.VIVIFI_USERNAME || "CoverMantra";
+const PASSWORD = process.env.VIVIFI_PASSWORD || "u?41DDBD5g3y=(";
+const CAMPAIGN_ID = Number(process.env.VIVIFI_CAMPAIGN_ID || 9192300);
 const LENDER_NAME = "flexsalary";
 
 // ------------ CONTROL ------------ //
@@ -134,46 +140,18 @@ function mapIncomeType(emp) {
   return emp && emp.toLowerCase() === "self employed" ? 2 : 6;
 }
 
-// Helper: API response se accept/reject determine karne ke liye
-function isLeadAccepted(apiResponse, httpSuccess) {
-  if (!httpSuccess || !apiResponse) return false;
-
-  // FlexSalary / Vivifi typical success indicators
-  if (apiResponse.ReasonCode === 0) return true;
-  if (apiResponse.IsSuccess === true || apiResponse.Success === true) return true;
-  if (String(apiResponse.Status || "").toLowerCase() === "accepted") return true;
-  if (String(apiResponse.Status || "").toLowerCase() === "success") return true;
-
-  // Agar HTTP 200 hai par koi error/reject keyword nahi hai
-  const msg = JSON.stringify(apiResponse).toLowerCase();
-  if (
-    msg.includes("reject") ||
-    msg.includes("fail") ||
-    msg.includes("error") ||
-    msg.includes("duplicate") ||
-    msg.includes("invalid")
-  ) {
-    return false;
-  }
-
-  return true;
-}
-
 // Detailed shouldSkip logic
 function shouldSkip(lead) {
-  // 1. Basic required fields check
   const required = ["phone", "pan", "dob", "gender", "name", "pincode"];
   for (const field of required) {
     if (!lead[field]) return `MISSING_REQUIRED_FIELD_${field.toUpperCase()}`;
   }
 
-  // Pincode 6-digit validation
   const pin = String(lead.pincode).trim();
   if (!/^\d{6}$/.test(pin)) return "INVALID_PINCODE";
 
   if (formatDob(lead.dob) === null) return "INVALID_DOB";
 
-  // 2. Check if already processed
   if (lead.processed && Array.isArray(lead.processed)) {
     const hasAlreadyProcessed = lead.processed.some((lender) =>
       String(lender).toLowerCase().startsWith(LENDER_NAME.toLowerCase())
@@ -181,7 +159,6 @@ function shouldSkip(lead) {
     if (hasAlreadyProcessed) return "ALREADY_PROCESSED";
   }
 
-  // 3. Employment Validation
   const emp = (lead.employment || "").trim().toLowerCase();
   if (
     emp === "self employed" ||
@@ -192,11 +169,9 @@ function shouldSkip(lead) {
   }
   if (emp !== "salaried") return "INVALID_EMPLOYMENT";
 
-  // 4. Income Validation
   const incomeVal = parseFloat(lead.income || 0);
   if (isNaN(incomeVal) || incomeVal < 25000) return "LOW_INCOME";
 
-  // 5. State Exclusions
   const state = (lead.state || "").trim().toLowerCase();
   const isJK =
     state.includes("jammu") ||
@@ -281,96 +256,171 @@ async function getAccessToken(forceRefresh = false) {
 
 // ---------------- PAYLOAD ---------------- //
 
-function buildPayload(doc) {
+function buildPayload(doc, leadReferenceId = "") {
   const [first, last] = splitName(doc);
   const dobFormatted = formatDob(doc.dob);
+
+  const personalDetails = {
+    FirstName: first,
+    LastName: last,
+    Email: doc.email || "NA",
+    PhoneNumber: String(doc.phone).trim(),
+    DateOfBirth: dobFormatted,
+    Gender: mapGender(doc.gender),
+    PanNumber: String(doc.pan).trim().toUpperCase(),
+  };
+
+  if (leadReferenceId) {
+    personalDetails.LeadReferenceID = leadReferenceId;
+  }
 
   return {
     Campaign: {
       CampaignId: CAMPAIGN_ID,
       IsMobile: false,
     },
-
-    PersonerDetails: {
-      FirstName: first,
-      LastName: last,
-      Email: doc.email || "NA",
-      PhoneNumber: doc.phone,
-      DateOfBirth: dobFormatted,
-      Gender: mapGender(doc.gender),
-      PanNumber: doc.pan,
-    },
-
+    PersonalDetails: personalDetails,
     CustomerAddressDetails: {
       ResidenceType: 1,
       PinCode: String(doc.pincode).trim(),
     },
-
     CustomerIncomeDetails: {
       IncomeType: mapIncomeType(doc.employment),
       GrossIncome: parseFloat(doc.income || 0),
     },
-
     CustomerBankDetails: {
       AccountType: 10,
     },
   };
 }
 
-// ---------------- WORKER ---------------- //
+function parseSubmitOutcome(submitData) {
+  let accepted = false;
+  let redirectionUrl = null;
+  let message = null;
 
-async function sendLead(lead, attempt = 1) {
+  if (Array.isArray(submitData)) {
+    for (const item of submitData) {
+      if (item?.Type === "Message") {
+        message = item.Message || null;
+        if (
+          item.ReasonCode === 0 ||
+          String(item.Message || "")
+            .toLowerCase()
+            .includes("accepted")
+        ) {
+          accepted = true;
+        }
+      }
+      if (item?.Type === "RedirectionUrl" && item.Message) {
+        redirectionUrl = item.Message;
+      }
+    }
+  }
+
+  return { accepted, redirectionUrl, message };
+}
+
+// ---------------- API CALL HELPER WITH 401 RETRY ---------------- //
+
+async function postWithTokenRetry(url, payload, leadName, stepLabel, attempt = 1) {
   const token = await getAccessToken();
   const headers = {
     "Content-Type": "application/json",
     AccessToken: token,
   };
 
-  const payload = buildPayload(lead);
-  log("INFO", `Sending payload for: ${lead.name} (attempt ${attempt})`);
-
-  let apiResponse;
-  let httpSuccess = false;
-
   try {
-    const res = await axios.post(LEAD_API_URL, payload, {
+    const res = await axios.post(url, payload, {
       headers,
       timeout: REQUEST_TIMEOUT,
     });
-    apiResponse = res.data;
-    httpSuccess = true;
+    return { ok: true, status: res.status, data: res.data };
   } catch (axiosError) {
     if (axiosError.response?.status === 401 && attempt === 1) {
-      log("WARN", `401 Unauthorized for ${lead.name}. Refreshing token & retrying...`);
-      cachedToken = null;
-      await getAccessToken(true);
-      return sendLead(lead, 2);
-    }
-
-    httpSuccess = false;
-
-    if (axiosError.response) {
-      apiResponse = axiosError.response.data;
       log(
         "WARN",
-        `API Error [${axiosError.response.status}] for ${lead.name}: ${JSON.stringify(apiResponse)}`
+        `401 Unauthorized on ${stepLabel} for ${leadName}. Refreshing token & retrying...`
       );
-    } else if (axiosError.request) {
-      apiResponse = {
-        error: "No response received from lender API (Timeout/Network)",
-      };
-      log("ERROR", `Network Timeout/No Response for ${lead.name}`);
-    } else {
-      apiResponse = { error: axiosError.message };
-      log(
-        "ERROR",
-        `Request Setup Error for ${lead.name}: ${axiosError.message}`
-      );
+      cachedToken = null;
+      await getAccessToken(true);
+      return postWithTokenRetry(url, payload, leadName, stepLabel, 2);
     }
+
+    if (axiosError.response) {
+      return {
+        ok: false,
+        status: axiosError.response.status,
+        data: axiosError.response.data,
+      };
+    }
+
+    if (axiosError.request) {
+      return {
+        ok: false,
+        status: null,
+        data: { error: "No response received from Vivifi API (Timeout/Network)" },
+      };
+    }
+
+    return {
+      ok: false,
+      status: null,
+      data: { error: axiosError.message },
+    };
+  }
+}
+
+// ---------------- WORKER (2-STEP: DEDUPE -> SUBMIT) ---------------- //
+
+async function sendLead(lead) {
+  log("INFO", `Processing 2-step flow for: ${lead.name}`);
+
+  // Step 1: PostDedupeLead
+  const dedupePayload = buildPayload(lead);
+  const dedupeRes = await postWithTokenRetry(
+    DEDUPE_API_URL,
+    dedupePayload,
+    lead.name,
+    "PostDedupeLead"
+  );
+
+  const decisionCode = dedupeRes.data?.DecisionCode;
+  const leadReferenceId = dedupeRes.data?.LeadReferenceID || "";
+
+  let submitRes = null;
+  let finalStatus = "REJECTED";
+  let redirectionUrl = null;
+  let submitMessage = null;
+
+  // Step 2: PostLeadCustomerV1 only when dedupe passes (DecisionCode 10 or 30) and LeadReferenceID is present
+  const dedupePassed =
+    dedupeRes.ok &&
+    (decisionCode === 10 || decisionCode === 30) &&
+    Boolean(leadReferenceId);
+
+  if (dedupePassed) {
+    const submitPayload = buildPayload(lead, leadReferenceId);
+    submitRes = await postWithTokenRetry(
+      SUBMIT_API_URL,
+      submitPayload,
+      lead.name,
+      "PostLeadCustomerV1"
+    );
+
+    const parsed = parseSubmitOutcome(submitRes.data);
+    redirectionUrl = parsed.redirectionUrl;
+    submitMessage = parsed.message;
+
+    if (submitRes.status === 201 && parsed.accepted) {
+      finalStatus = "ACCEPTED";
+    } else {
+      finalStatus = "REJECTED";
+    }
+  } else {
+    finalStatus = "REJECTED";
   }
 
-  const accepted = isLeadAccepted(apiResponse, httpSuccess);
-  const referStatus = accepted ? "ACCEPTED" : "REJECTED";
   const nowIso = new Date().toISOString();
 
   // 1. Response collection log
@@ -379,9 +429,13 @@ async function sendLead(lead, attempt = 1) {
       phone: lead.phone,
       pan: lead.pan,
       name: lead.name,
-      status: referStatus,
-      http_success: httpSuccess,
-      api_response: apiResponse,
+      status: finalStatus,
+      decision_code: decisionCode ?? null,
+      lead_reference_id: leadReferenceId || null,
+      redirection_url: redirectionUrl,
+      submit_message: submitMessage,
+      dedupe_response: dedupeRes.data,
+      submit_response: submitRes ? submitRes.data : null,
       createdAt: nowIso.slice(0, 10),
     });
   } catch (dbError) {
@@ -394,13 +448,27 @@ async function sendLead(lead, attempt = 1) {
       { _id: lead._id },
       {
         $addToSet: {
-          processed: `${LENDER_NAME}: ${referStatus.toLowerCase()}`,
+          processed: `${LENDER_NAME}: ${finalStatus.toLowerCase()}`,
         },
         $set: {
           [`refer.${LENDER_NAME}`]: {
-            status: referStatus,
-            http_success: httpSuccess,
-            response: apiResponse,
+            status: finalStatus,
+            decisionCode: decisionCode ?? null,
+            leadReferenceId: leadReferenceId || null,
+            redirectionUrl,
+            submitMessage,
+            dedupe: {
+              ok: dedupeRes.ok,
+              httpStatus: dedupeRes.status,
+              response: dedupeRes.data,
+            },
+            submit: submitRes
+              ? {
+                  ok: submitRes.ok,
+                  httpStatus: submitRes.status,
+                  response: submitRes.data,
+                }
+              : null,
             updatedAt: nowIso,
           },
         },
