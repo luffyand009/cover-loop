@@ -6,9 +6,9 @@ const MONGO_URI = process.env.MONGO_URI_COVER;
 const DB_NAME = "coverloop";
 
 const LEAD_COLLECTION = process.env.LEAD_COLLECTION || "keshvadb";
-const RESPONSE_COLLECTION = process.env.RESPONSE_COLLECTION || "cover_vivi4";
+const RESPONSE_COLLECTION = process.env.RESPONSE_COLLECTION || "cover_vivi";
 
-// ⚠️ Production aane par Vivifi se confirmed live base URL set karein
+// ⚠️ Update BASE_URL for Production after confirming with Vivifi Integration Manager
 const BASE_URL =
   process.env.VIVIFI_BASE_URL || "https://stageapi.finextqa.xyz:443";
 const ACCESS_TOKEN_URL =
@@ -163,9 +163,10 @@ function shouldSkip(lead) {
   if (!/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/.test(panStr)) return "INVALID_PAN";
 
   if (lead.processed && Array.isArray(lead.processed)) {
-    const alreadyDone = lead.processed.some((entry) =>
-      String(entry).toLowerCase().startsWith(`${LENDER_NAME.toLowerCase()}:`) ||
-      String(entry).toLowerCase() === LENDER_NAME.toLowerCase()
+    const alreadyDone = lead.processed.some(
+      (entry) =>
+        String(entry).toLowerCase().startsWith(`${LENDER_NAME.toLowerCase()}:`) ||
+        String(entry).toLowerCase() === LENDER_NAME.toLowerCase()
     );
     if (alreadyDone) return "ALREADY_PROCESSED";
   }
@@ -269,7 +270,6 @@ function buildPayload(doc, leadReferenceId = "") {
     PanNumber: panClean,
   };
 
-  // Step 2 (PostLeadCustomerV1) mein LeadReferenceID bhejna mandatory hai
   if (leadReferenceId) {
     personalDetails.LeadReferenceID = leadReferenceId;
   }
@@ -301,21 +301,29 @@ function buildPayload(doc, leadReferenceId = "") {
 function normalizeErrorPayload(axiosError) {
   if (axiosError.response) {
     let data = axiosError.response.data;
-    // 401 mein Message ke andar JSON string aa sakti hai
     if (axiosError.response.status === 401 && typeof data?.Message === "string") {
       try {
         data = JSON.parse(data.Message);
       } catch (_) {}
     }
-    return { status: axiosError.response.status, data };
+    return {
+      status: axiosError.response.status,
+      cfRay: axiosError.response.headers?.["cf-ray"] || null,
+      data,
+    };
   }
   if (axiosError.request) {
     return {
       status: 0,
+      cfRay: null,
       data: { error: "No response received from Vivifi API (Timeout/Network)" },
     };
   }
-  return { status: 0, data: { error: axiosError.message } };
+  return {
+    status: 0,
+    cfRay: null,
+    data: { error: axiosError.message },
+  };
 }
 
 function parseSubmitArrayResponse(submitData) {
@@ -350,7 +358,7 @@ function parseSubmitArrayResponse(submitData) {
   return { accepted, declined, redirectionUrl, message };
 }
 
-// ---------------- API CALL WITH 401 RETRY ---------------- //
+// ---------------- API CALL WITH 401 RETRY & DETAILED ERROR LOG ---------------- //
 
 async function postVivifi(url, payload, leadName, stepName, attempt = 1) {
   const token = await getAccessToken();
@@ -364,7 +372,12 @@ async function postVivifi(url, payload, leadName, stepName, attempt = 1) {
       headers,
       timeout: REQUEST_TIMEOUT,
     });
-    return { ok: true, status: res.status, data: res.data };
+    return {
+      ok: true,
+      status: res.status,
+      cfRay: res.headers?.["cf-ray"] || null,
+      data: res.data,
+    };
   } catch (axiosError) {
     if (axiosError.response?.status === 401 && attempt === 1) {
       log("WARN", `401 on ${stepName} for ${leadName}. Refreshing token & retrying...`);
@@ -372,8 +385,24 @@ async function postVivifi(url, payload, leadName, stepName, attempt = 1) {
       await getAccessToken(true);
       return postVivifi(url, payload, leadName, stepName, 2);
     }
+
     const err = normalizeErrorPayload(axiosError);
-    return { ok: false, status: err.status, data: err.data };
+    const bodyPreview =
+      typeof err.data === "string"
+        ? err.data.slice(0, 300)
+        : JSON.stringify(err.data);
+
+    log(
+      "WARN",
+      `HTTP ${err.status} on ${stepName} (${url}) for ${leadName} [cf-ray: ${err.cfRay || "N/A"}]: ${bodyPreview}`
+    );
+
+    return {
+      ok: false,
+      status: err.status,
+      cfRay: err.cfRay,
+      data: err.data,
+    };
   }
 }
 
@@ -468,12 +497,14 @@ async function sendLead(lead) {
             dedupe: {
               ok: dedupeRes.ok,
               httpStatus: dedupeRes.status,
+              cfRay: dedupeRes.cfRay,
               response: dedupeRes.data,
             },
             submit: submitRes
               ? {
                   ok: submitRes.ok,
                   httpStatus: submitRes.status,
+                  cfRay: submitRes.cfRay,
                   response: submitRes.data,
                 }
               : null,
