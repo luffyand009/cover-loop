@@ -14,11 +14,16 @@ const LEAD_API_URL =
   process.env.PAISABOXX_ENDPOINT ||
   "https://dev-identity.paisaboxx.com/api/partner/lead-push";
 
-const PARTNER_ID = process.env.PAISABOXX_PARTNER_ID;
-const API_KEY = process.env.PAISABOXX_API_KEY;
+const PARTNER_ID = process.env.PAISABOXX_PARTNER_ID || "1e539c4038";
+const API_KEY =
+  process.env.PAISABOXX_API_KEY ||
+  "pk_live_MAxWSUDLL7ZSo1hlsygmED41j7B0w4ufZ0qoEJ-F0uG";
 
 const LENDER_NAME = "paisaboxx";
 const MIN_MONTHLY_SALARY = 18000;
+
+// Set RETRY_FAILED=true in .env to re-run docs that only have paisaboxx_failed_*
+const RETRY_FAILED = process.env.RETRY_FAILED === "true";
 
 // ------------ OPTIONAL PINCODES FROM EXCEL ------------ //
 const PINCODE_FILE_PATH = path.join(__dirname, "xlsx", "paisaboxx.xlsx");
@@ -186,8 +191,28 @@ function cleanOrNull(val) {
   return str.length ? str : null;
 }
 
+function getProcessedEntries(lead) {
+  if (!Array.isArray(lead.processed)) return [];
+  return lead.processed.map((entry) => String(entry).trim().toLowerCase());
+}
+
 // Detailed shouldSkip logic with precise tagging
 function shouldSkip(lead) {
+  const entries = getProcessedEntries(lead);
+
+  // Already accepted/pushed cleanly
+  if (entries.includes(LENDER_NAME)) {
+    return "ALREADY_PROCESSED";
+  }
+
+  // Only skip failed attempts when RETRY_FAILED is false
+  if (
+    !RETRY_FAILED &&
+    entries.some((e) => e.startsWith(`${LENDER_NAME}_failed_`))
+  ) {
+    return "ALREADY_PROCESSED";
+  }
+
   // 1. Mandatory fields check per Paisaboxx spec
   const phone = String(lead.phone || "").trim();
   const pan = String(lead.pan || "").trim().toUpperCase();
@@ -195,21 +220,13 @@ function shouldSkip(lead) {
   if (!/^\d{10}$/.test(phone)) return "INVALID_MOBILE";
   if (!/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/.test(pan)) return "INVALID_PAN";
 
-  // 2. Check if already processed
-  if (lead.processed && Array.isArray(lead.processed)) {
-    const hasAlreadyProcessed = lead.processed.some((entry) =>
-      String(entry).toLowerCase().startsWith(LENDER_NAME.toLowerCase())
-    );
-    if (hasAlreadyProcessed) return "ALREADY_PROCESSED";
-  }
-
-  // 3. Income Validation (18000 plus)
+  // 2. Income Validation (18000 plus)
   const incomeVal = parseFloat(lead.income);
   if (Number.isNaN(incomeVal) || incomeVal < MIN_MONTHLY_SALARY) {
     return "LOW_INCOME";
   }
 
-  // 4. Optional Excel Pincode Validation
+  // 3. Optional Excel Pincode Validation
   const leadPincode = String(lead.pincode || "").trim();
   if (
     USE_PINCODE_FILTER &&
@@ -280,8 +297,7 @@ async function sendLead(lead) {
     });
     statusCode = res.status;
     apiResponse = res.data;
-    isSuccess =
-      res.status === 200 && res.data?.data?.status === "ACCEPTED";
+    isSuccess = res.status === 200 && res.data?.data?.status === "ACCEPTED";
   } catch (axiosError) {
     isSuccess = false;
 
@@ -326,14 +342,16 @@ async function sendLead(lead) {
     : `${LENDER_NAME}_failed_${statusCode || "err"}`;
 
   try {
-    await leadCol.updateOne(
-      { _id: lead._id },
-      {
-        $addToSet: {
-          processed: processedTag,
-        },
-      }
-    );
+    const updateOp = isSuccess
+      ? {
+          $addToSet: { processed: LENDER_NAME },
+          $pull: { processed: { $regex: `^${LENDER_NAME}_failed_` } },
+        }
+      : {
+          $addToSet: { processed: processedTag },
+        };
+
+    await leadCol.updateOne({ _id: lead._id }, updateOp);
   } catch (dbError) {
     log(
       "ERROR",
@@ -378,17 +396,28 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function processLeads() {
-  log("INFO", "🔍 Fetching unprocessed leads from MongoDB...");
+function buildLeadQuery() {
+  if (RETRY_FAILED) {
+    return {
+      processed: { $ne: LENDER_NAME },
+    };
+  }
 
-  const query = {
-    $or: [
-      { processed: { $exists: false } },
-      { processed: { $regex: `^((?!${LENDER_NAME}).)*$`, $options: "i" } },
+  return {
+    $and: [
+      { processed: { $ne: LENDER_NAME } },
+      { processed: { $not: { $regex: `^${LENDER_NAME}_failed_`, $options: "i" } } },
     ],
   };
+}
 
-  const cursor = leadCol.find(query).limit(MAX_LEADS);
+async function processLeads() {
+  log(
+    "INFO",
+    `🔍 Fetching unprocessed leads from MongoDB (RETRY_FAILED=${RETRY_FAILED})...`
+  );
+
+  const cursor = leadCol.find(buildLeadQuery()).limit(MAX_LEADS);
 
   let total = 0;
   let processed = 0;
@@ -460,7 +489,7 @@ async function processLeads() {
 async function main() {
   try {
     if (!PARTNER_ID || !API_KEY) {
-      log("ERROR", "❌ Missing PAISABOXX_PARTNER_ID or PAISABOXX_API_KEY in .env");
+      log("ERROR", "❌ Missing PAISABOXX_PARTNER_ID or PAISABOXX_API_KEY");
       return;
     }
 
