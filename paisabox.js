@@ -12,7 +12,7 @@ const RESPONSE_COLLECTION = "keshva_paisaboxx";
 
 const LEAD_API_URL =
   process.env.PAISABOXX_ENDPOINT ||
-  "https://dev-identity.paisaboxx.com/api/partner/lead-push";
+  "https://partners.paisaboxx.com/partner/lead-push";
 
 const PARTNER_ID = process.env.PAISABOXX_PARTNER_ID || "1e539c4038";
 const API_KEY =
@@ -245,9 +245,10 @@ function buildPayload(doc) {
   const dobIso = formatDobIso(doc.dob);
   const pin = String(doc.pincode || "").trim();
 
-  const source = cleanOrNull(doc.source) || "Partner Portal";
-  const campaign = cleanOrNull(doc.campaign) || "Default Campaign";
-  const campaignSource = cleanOrNull(doc.campaign_source) || "Digital Marketing";
+  const source = cleanOrNull(doc.source) || "covermantra";
+  const campaign = cleanOrNull(doc.campaign) || "covermantra_lead_push";
+  const campaignSource =
+    cleanOrNull(doc.campaign_source) || "covermantra_lead_push";
 
   return {
     mobile: String(doc.phone).trim(),
@@ -280,7 +281,6 @@ async function sendLead(lead) {
   console.log("Sending payload for:", lead.name, "Pin:", lead.pincode);
 
   const headers = {
-    accept: "*/*",
     "Content-Type": "application/json",
     "partner-id": PARTNER_ID,
     "api-key": API_KEY,
@@ -297,7 +297,10 @@ async function sendLead(lead) {
     });
     statusCode = res.status;
     apiResponse = res.data;
-    isSuccess = res.status === 200 && res.data?.data?.status === "ACCEPTED";
+    isSuccess =
+      res.status === 200 &&
+      (res.data?.data?.status === "ACCEPTED" ||
+        res.data?.status === "success");
   } catch (axiosError) {
     isSuccess = false;
 
