@@ -14,6 +14,10 @@ const LEAD_API_URL =
   process.env.PAISABOXX_ENDPOINT ||
   "https://partners.paisaboxx.com/partner/lead-push";
 
+const DEDUPE_API_URL =
+  process.env.PAISABOXX_DEDUPE_URL ||
+  "https://partners.paisaboxx.com/dedupe";
+
 const PARTNER_ID = process.env.PAISABOXX_PARTNER_ID || "1e539c4038";
 const API_KEY =
   process.env.PAISABOXX_API_KEY ||
@@ -72,7 +76,7 @@ const MAX_LEADS = 500000;
 const BATCH_SIZE = 100;
 const MAX_WORKERS = 7;
 const REQUEST_TIMEOUT = 30000; // ms
-const BATCH_DELAY = 1000; // ms
+const BATCH_DELAY = 1500; // ms (2 API calls per lead due to dedupe + push)
 
 // ---------------- LOGGING ---------------- //
 function log(level, message) {
@@ -200,15 +204,22 @@ function getProcessedEntries(lead) {
 function shouldSkip(lead) {
   const entries = getProcessedEntries(lead);
 
-  // Already accepted/pushed cleanly
-  if (entries.includes(LENDER_NAME)) {
+  // Already accepted/pushed cleanly or known duplicate from dedupe API
+  if (
+    entries.includes(LENDER_NAME) ||
+    entries.includes(`${LENDER_NAME}_dedupe_hit`)
+  ) {
     return "ALREADY_PROCESSED";
   }
 
   // Only skip failed attempts when RETRY_FAILED is false
   if (
     !RETRY_FAILED &&
-    entries.some((e) => e.startsWith(`${LENDER_NAME}_failed_`))
+    entries.some(
+      (e) =>
+        e.startsWith(`${LENDER_NAME}_failed_`) ||
+        e === `${LENDER_NAME}_dedupe_err`
+    )
   ) {
     return "ALREADY_PROCESSED";
   }
@@ -237,6 +248,52 @@ function shouldSkip(lead) {
   }
 
   return false;
+}
+
+// ---------------- DEDUPE API ---------------- //
+async function checkDedupe(mobile) {
+  try {
+    const res = await axios.post(
+      DEDUPE_API_URL,
+      { mobileNumber: String(mobile).trim() },
+      {
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "*/*",
+        },
+        timeout: REQUEST_TIMEOUT,
+      }
+    );
+
+    const hasLoan = res.data?.data?.hasLoan;
+    if (typeof hasLoan === "boolean") {
+      return {
+        ok: true,
+        hasLoan,
+        statusCode: res.status,
+        raw: res.data,
+      };
+    }
+
+    return {
+      ok: false,
+      statusCode: res.status,
+      raw: res.data || { error: "Unexpected dedupe response format" },
+    };
+  } catch (err) {
+    if (err.response) {
+      return {
+        ok: false,
+        statusCode: err.response.status,
+        raw: err.response.data,
+      };
+    }
+    return {
+      ok: false,
+      statusCode: err.request ? 408 : 500,
+      raw: { error: err.message },
+    };
+  }
 }
 
 // ---------------- PAYLOAD ---------------- //
@@ -277,7 +334,92 @@ function buildPayload(doc) {
 
 // ---------------- WORKER ---------------- //
 async function sendLead(lead) {
+  const phone = String(lead.phone || "").trim();
   const payload = buildPayload(lead);
+  console.log("Checking dedupe for:", lead.name, "Phone:", phone);
+
+  const dedupe = await checkDedupe(phone);
+
+  if (!dedupe.ok) {
+    log(
+      "WARN",
+      `Dedupe Error [${dedupe.statusCode}] for ${lead.name}: ${JSON.stringify(
+        dedupe.raw
+      )}`
+    );
+
+    try {
+      await responseCol.insertOne({
+        stage: "DEDUPE",
+        phone: lead.phone,
+        pan: lead.pan,
+        name: lead.name,
+        pincode: lead.pincode,
+        monthly_salary: payload.monthly_salary,
+        status_code: dedupe.statusCode,
+        status: "DEDUPE_FAILED",
+        api_response: dedupe.raw,
+        createdAt: new Date().toISOString().slice(0, 10),
+      });
+    } catch (dbError) {
+      log("ERROR", `Failed to insert dedupe log in responseCol: ${dbError.message}`);
+    }
+
+    try {
+      await leadCol.updateOne(
+        { _id: lead._id },
+        { $addToSet: { processed: `${LENDER_NAME}_dedupe_err` } }
+      );
+    } catch (dbError) {
+      log(
+        "ERROR",
+        `Failed to update dedupe err status in leadCol: ${dbError.message}`
+      );
+    }
+    return;
+  }
+
+  if (dedupe.hasLoan === true) {
+    log("INFO", `⏭️ Dedupe hit (hasLoan=true) for ${lead.name} (${phone})`);
+
+    try {
+      await responseCol.insertOne({
+        stage: "DEDUPE",
+        phone: lead.phone,
+        pan: lead.pan,
+        name: lead.name,
+        pincode: lead.pincode,
+        monthly_salary: payload.monthly_salary,
+        status_code: dedupe.statusCode,
+        status: "DUPLICATE_LEAD",
+        api_response: dedupe.raw,
+        createdAt: new Date().toISOString().slice(0, 10),
+      });
+    } catch (dbError) {
+      log("ERROR", `Failed to insert dedupe hit in responseCol: ${dbError.message}`);
+    }
+
+    try {
+      await leadCol.updateOne(
+        { _id: lead._id },
+        {
+          $addToSet: { processed: `${LENDER_NAME}_dedupe_hit` },
+          $pull: {
+            processed: {
+              $in: [`${LENDER_NAME}_dedupe_err`],
+            },
+          },
+        }
+      );
+    } catch (dbError) {
+      log(
+        "ERROR",
+        `Failed to update dedupe hit status in leadCol: ${dbError.message}`
+      );
+    }
+    return;
+  }
+
   console.log("Sending payload for:", lead.name, "Pin:", lead.pincode);
 
   const headers = {
@@ -326,6 +468,7 @@ async function sendLead(lead) {
 
   try {
     await responseCol.insertOne({
+      stage: "LEAD_PUSH",
       phone: lead.phone,
       pan: lead.pan,
       name: lead.name,
@@ -348,7 +491,11 @@ async function sendLead(lead) {
     const updateOp = isSuccess
       ? {
           $addToSet: { processed: LENDER_NAME },
-          $pull: { processed: { $regex: `^${LENDER_NAME}_failed_` } },
+          $pull: {
+            processed: {
+              $regex: `^${LENDER_NAME}_(failed_|dedupe_err)`,
+            },
+          },
         }
       : {
           $addToSet: { processed: processedTag },
@@ -400,16 +547,23 @@ function sleep(ms) {
 }
 
 function buildLeadQuery() {
+  const excludedBase = [LENDER_NAME, `${LENDER_NAME}_dedupe_hit`];
+
   if (RETRY_FAILED) {
     return {
-      processed: { $ne: LENDER_NAME },
+      processed: { $nin: excludedBase },
     };
   }
 
   return {
     $and: [
-      { processed: { $ne: LENDER_NAME } },
-      { processed: { $not: { $regex: `^${LENDER_NAME}_failed_`, $options: "i" } } },
+      { processed: { $nin: excludedBase } },
+      { processed: { $ne: `${LENDER_NAME}_dedupe_err` } },
+      {
+        processed: {
+          $not: { $regex: `^${LENDER_NAME}_failed_`, $options: "i" },
+        },
+      },
     ],
   };
 }
