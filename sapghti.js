@@ -8,7 +8,7 @@ require("dotenv").config();
 const MONGO_URI = process.env.MONGO_URI_COVER || process.env.MONGO_URI;
 const DB_NAME = process.env.MONGO_DB_NAME || "coverloop";
 
-const LEAD_COLLECTION = process.env.LEADS_COLLECTION || "leads";
+const LEAD_COLLECTION = process.env.LEADS_COLLECTION || "payme";
 const RESPONSE_COLLECTION = process.env.SPHEETI_RESPONSE_COLLECTION || "spheeti_dispatches";
 
 const LEAD_API_URL =
