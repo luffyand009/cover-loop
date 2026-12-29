@@ -9,7 +9,8 @@ const MONGO_URI = process.env.MONGO_URI_COVER || process.env.MONGO_URI;
 const DB_NAME = process.env.MONGO_DB_NAME || "coverloop";
 
 const LEAD_COLLECTION = process.env.LEADS_COLLECTION || "payme";
-const RESPONSE_COLLECTION = process.env.SPHEETI_RESPONSE_COLLECTION || "spheeti_dispatches";
+const RESPONSE_COLLECTION =
+  process.env.SPHEETI_RESPONSE_COLLECTION || "spheeti_dispatches";
 
 const LEAD_API_URL =
   process.env.SPHEETI_LEAD_URL ||
@@ -25,11 +26,16 @@ const ENABLE_OFFER_PRECHECK = process.env.ENABLE_OFFER_PRECHECK !== "false";
 const REQUIRE_PINCODE_XLSX = process.env.REQUIRE_PINCODE_XLSX === "true";
 const COOLDOWN_DAYS = Number(process.env.SPHEETI_COOLDOWN_DAYS || 45);
 
-// ------------ PINCODE LIST + OPTIONAL EXCEL ------------ //
-const PINCODE_FILE_PATH = path.join(
-  __dirname,
-  process.env.PINCODE_XLSX_PATH || "spheti.xlsx"
-);
+// ------------ PINCODE LIST + EXCEL ------------ //
+function resolvePincodeFilePath() {
+  const envPath = (process.env.PINCODE_XLSX_PATH || "").trim();
+  if (envPath) {
+    return path.isAbsolute(envPath) ? envPath : path.join(__dirname, envPath);
+  }
+  return path.join(__dirname, "xlsx", "spheti.xlsx");
+}
+
+const PINCODE_FILE_PATH = resolvePincodeFilePath();
 
 // Yahan apni hardcoded / fallback serviceable pincode list add/edit karein
 const PINCODE_LIST = [
@@ -80,7 +86,9 @@ function loadValidPincodes() {
       }
     }
 
-    console.log(`✅ Loaded ${pincodes.size} valid pincodes (PINCODE_LIST + Excel).`);
+    console.log(
+      `✅ Loaded ${pincodes.size} valid pincodes from ${PINCODE_FILE_PATH}.`
+    );
     return pincodes;
   } catch (error) {
     console.error(`❌ Error loading pincode file: ${error.message}`);
@@ -120,15 +128,20 @@ let leadCol;
 let responseCol;
 
 async function connectMongo() {
-  if (!MONGO_URI) throw new Error("MONGO_URI_COVER or MONGO_URI missing in .env");
+  if (!MONGO_URI)
+    throw new Error("MONGO_URI_COVER or MONGO_URI missing in .env");
   client = new MongoClient(MONGO_URI);
   await client.connect();
   const db = client.db(DB_NAME);
   leadCol = db.collection(LEAD_COLLECTION);
   responseCol = db.collection(RESPONSE_COLLECTION);
 
-  await responseCol.createIndex({ internalLeadId: 1 }, { unique: true, sparse: true }).catch(() => {});
-  await responseCol.createIndex({ panNumber: 1, cooldownUntil: 1 }).catch(() => {});
+  await responseCol
+    .createIndex({ internalLeadId: 1 }, { unique: true, sparse: true })
+    .catch(() => {});
+  await responseCol
+    .createIndex({ panNumber: 1, cooldownUntil: 1 })
+    .catch(() => {});
   log("INFO", "✅ MongoDB Connected Successfully");
 }
 
@@ -156,7 +169,9 @@ function formatDob(rawDob) {
   if (!rawDob) return null;
 
   if (rawDob instanceof Date && !isNaN(rawDob)) {
-    return `${pad2(rawDob.getUTCDate())}-${pad2(rawDob.getUTCMonth() + 1)}-${rawDob.getUTCFullYear()}`;
+    return `${pad2(rawDob.getUTCDate())}-${pad2(
+      rawDob.getUTCMonth() + 1
+    )}-${rawDob.getUTCFullYear()}`;
   }
 
   if (typeof rawDob === "string") {
@@ -177,7 +192,11 @@ function formatDob(rawDob) {
 
 function mapEmploymentType(doc) {
   const rawEmp = String(
-    doc.employmentType || doc.employment_type || doc.employment || doc.occupation || ""
+    doc.employmentType ||
+      doc.employment_type ||
+      doc.employment ||
+      doc.occupation ||
+      ""
   )
     .trim()
     .toLowerCase()
@@ -190,7 +209,9 @@ function mapEmploymentType(doc) {
 
 function mapLeadDoc(doc) {
   const [firstName, lastName] = splitName(doc);
-  const mobileNumber = String(doc.mobileNumber || doc.mobile || doc.phone || "")
+  const mobileNumber = String(
+    doc.mobileNumber || doc.mobile || doc.phone || ""
+  )
     .replace(/\D/g, "")
     .slice(-10);
   const panNumber = String(doc.panNumber || doc.pan || "").trim().toUpperCase();
@@ -200,10 +221,13 @@ function mapLeadDoc(doc) {
     doc.companyName || doc.company_name || doc.employer || ""
   ).trim();
   const netInHandSalary = Number(
-    String(doc.netInHandSalary || doc.salary || doc.monthlyIncome || doc.income || 0).replace(
-      /,/g,
-      ""
-    )
+    String(
+      doc.netInHandSalary ||
+        doc.salary ||
+        doc.monthlyIncome ||
+        doc.income ||
+        0
+    ).replace(/,/g, "")
   );
 
   return {
@@ -227,7 +251,10 @@ function validateMappedLead(m) {
   if (!m.lastName) errors.push("lastName");
   if (!/^[6-9][0-9]{9}$/.test(m.mobileNumber)) errors.push("mobileNumber");
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(m.email)) errors.push("email");
-  if (!m.dob || !/^(0[1-9]|[12][0-9]|3[01])-(0[1-9]|1[0-2])-\d{4}$/.test(m.dob)) {
+  if (
+    !m.dob ||
+    !/^(0[1-9]|[12][0-9]|3[01])-(0[1-9]|1[0-2])-\d{4}$/.test(m.dob)
+  ) {
     errors.push("dob");
   }
   if (!m.city) errors.push("city");
@@ -312,17 +339,19 @@ async function postWithRetry(url, body) {
 }
 
 async function markLeadProcessed(leadId, tag) {
-  await leadCol.updateOne(
-    { _id: leadId },
-    { $addToSet: { processed: tag } }
-  );
+  await leadCol.updateOne({ _id: leadId }, { $addToSet: { processed: tag } });
 }
 
 // ---------------- WORKER ---------------- //
 async function sendLead(lead) {
   const mapped = mapLeadDoc(lead);
   const tag = `[Lead:${lead._id} | PAN:${maskPan(mapped.panNumber)}]`;
-  console.log("Processing Spheeti lead:", mapped.firstName, "Pin:", mapped.pincode);
+  console.log(
+    "Processing Spheeti lead:",
+    mapped.firstName,
+    "Pin:",
+    mapped.pincode
+  );
 
   // 45-Day PAN Cooldown check
   const activeCooldown = await responseCol.findOne({
@@ -330,21 +359,23 @@ async function sendLead(lead) {
     cooldownUntil: { $gt: new Date() },
   });
   if (activeCooldown) {
-    await responseCol.updateOne(
-      { internalLeadId: lead._id },
-      {
-        $setOnInsert: {
-          internalLeadId: lead._id,
-          panNumber: mapped.panNumber,
-          mobileNumber: mapped.mobileNumber,
-          employmentType: mapped.employmentType,
-          status: "SKIPPED_COOLDOWN_45D",
-          errorMessage: "45-day PAN cooldown",
-          createdAt: new Date().toISOString().slice(0, 10),
+    await responseCol
+      .updateOne(
+        { internalLeadId: lead._id },
+        {
+          $setOnInsert: {
+            internalLeadId: lead._id,
+            panNumber: mapped.panNumber,
+            mobileNumber: mapped.mobileNumber,
+            employmentType: mapped.employmentType,
+            status: "SKIPPED_COOLDOWN_45D",
+            errorMessage: "45-day PAN cooldown",
+            createdAt: new Date().toISOString().slice(0, 10),
+          },
         },
-      },
-      { upsert: true }
-    ).catch(() => {});
+        { upsert: true }
+      )
+      .catch(() => {});
     await markLeadProcessed(lead._id, `${LENDER_NAME}: skipped_COOLDOWN_45D`);
     return;
   }
@@ -353,7 +384,10 @@ async function sendLead(lead) {
   if (ENABLE_OFFER_PRECHECK) {
     const offerBody =
       mapped.employmentType === "salaried"
-        ? { employmentType: "salaried", salary: Math.round(mapped.netInHandSalary) }
+        ? {
+            employmentType: "salaried",
+            salary: Math.round(mapped.netInHandSalary),
+          }
         : { employmentType: "selfEmployed" };
 
     const offerRes = await postWithRetry(OFFER_API_URL, offerBody);
@@ -383,7 +417,10 @@ async function sendLead(lead) {
           },
           { upsert: true }
         );
-        await markLeadProcessed(lead._id, `${LENDER_NAME}: skipped_OFFER_INELIGIBLE`);
+        await markLeadProcessed(
+          lead._id,
+          `${LENDER_NAME}: skipped_OFFER_INELIGIBLE`
+        );
         await sleep(BATCH_DELAY);
         return;
       }
@@ -420,7 +457,9 @@ async function sendLead(lead) {
     throw new Error("CRITICAL 401 on Lead API — Stopping worker!");
   }
 
-  const cooldownUntil = new Date(Date.now() + COOLDOWN_DAYS * 24 * 60 * 60 * 1000);
+  const cooldownUntil = new Date(
+    Date.now() + COOLDOWN_DAYS * 24 * 60 * 60 * 1000
+  );
 
   if (res.status === 200 && res.data?.id && res.data?.redirectUrl) {
     await responseCol.updateOne(
@@ -433,7 +472,9 @@ async function sendLead(lead) {
           employmentType: mapped.employmentType,
           spheetiLeadId: res.data.id,
           redirectUrl: res.data.redirectUrl,
-          loanOffers: Array.isArray(res.data.loanOffers) ? res.data.loanOffers : [],
+          loanOffers: Array.isArray(res.data.loanOffers)
+            ? res.data.loanOffers
+            : [],
           status: "SUCCESS",
           httpStatus: 200,
           api_response: res.data,
@@ -469,7 +510,9 @@ async function sendLead(lead) {
     );
     await markLeadProcessed(
       lead._id,
-      isCooldown ? `${LENDER_NAME}: skipped_COOLDOWN_45D` : `${LENDER_NAME}_failed_${res.status}`
+      isCooldown
+        ? `${LENDER_NAME}: skipped_COOLDOWN_45D`
+        : `${LENDER_NAME}_failed_${res.status}`
     );
     log("WARN", `${tag} HTTP ${res.status}: ${errMsg}`);
   }
@@ -547,7 +590,9 @@ async function processLeads() {
       skippedBulkOps.push({
         updateOne: {
           filter: { _id: lead._id },
-          update: { $addToSet: { processed: `${LENDER_NAME}: skipped_${skipReason}` } },
+          update: {
+            $addToSet: { processed: `${LENDER_NAME}: skipped_${skipReason}` },
+          },
         },
       });
 
