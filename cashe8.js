@@ -15,6 +15,8 @@ const LEAD_COLLECTION = "payme4";
 const RESPONSE_COLLECTION = "cashe_responses4";
 const LENDER_NAME = "cashe";
 const SAVE_ON_LEAD = true;
+const SAVE_NON_API_ON_LEAD = false; // true rakhne par skipped leads par bhi RefArr/apiResponse push hoga
+const STALE_LOCK_MINUTES = 30;     // Crashed IN_PROGRESS lock recover karne ke liye
 
 // --- ELIGIBILITY RULES ---
 const REQUIRED_EMPLOYMENT_TYPE = "SALARIED";
@@ -33,8 +35,8 @@ const SECRET_KEY = process.env.CASHE_SECRET_KEY || "wEz\\b2/gOp5R%tD8";
 const PINCODE_FILE_PATH = path.join(__dirname, "xlsx", "cashe.xlsx");
 
 // --- SPEED & SAFETY TUNING ---
-const CONCURRENCY_LIMIT = 4; // 4 parallel workers (6 ya 8 tab karein jab error na aaye)
-const DELAY_MS = 300;        // Har lead ke baad chhota gap (API burst control ke liye)
+const CONCURRENCY_LIMIT = 4;
+const DELAY_MS = 300;
 const REQUEST_TIMEOUT = 25000;
 const MAX_RETRIES = 2;
 
@@ -207,19 +209,26 @@ function extractValidAadhaar(item = {}) {
     item.aadhaar ??
     item.aadhar ??
     item.aadhaar_no ??
-    item.aadhar_no ??
     item.aadhaarNumber ??
+    item.aadharCard ??
+    item.kyc?.aadhaar ??
     "";
   const digitsOnly = String(raw).replace(/\D/g, "");
   return /^[2-9]\d{11}$/.test(digitsOnly) ? digitsOnly : null;
 }
 
+function normalizePan(panStr) {
+  const clean = String(panStr || "").trim().toUpperCase();
+  return /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(clean) ? clean : null;
+}
+
 function evaluateSkip(lead) {
-  const mobile = lead.phone || lead.mobile || lead.contact || "";
+  const mobile = String(lead.phone || lead.mobile || lead.contact || "").replace(/\D/g, "");
   const leadPincode = String(lead.pincode || "").trim();
   const empType = normalizeEmploymentType(lead);
   const monthlyIncome = parseMonthlyIncome(lead);
   const age = calculateAgeFromDOB(lead.dob);
+  const validPan = normalizePan(lead.pan);
 
   const meta = {
     empType,
@@ -228,10 +237,15 @@ function evaluateSkip(lead) {
     age,
     dob: lead.dob ?? "",
     pincode: leadPincode,
+    hasValidPan: Boolean(validPan),
   };
 
   if (!mobile || !leadPincode) {
     return { reason: "MISSING_REQUIRED_FIELD", meta };
+  }
+
+  if (!validPan) {
+    return { reason: "MISSING_OR_INVALID_PAN", meta };
   }
 
   if (allowedPincodes.size > 0 && !allowedPincodes.has(leadPincode)) {
@@ -281,25 +295,30 @@ async function postWithRetry(url, payload, retries = MAX_RETRIES) {
   }
 }
 
-async function markLeadStatus(leadCol, leadId, statusTag, apiEntry = null) {
+async function markLeadStatus(leadCol, leadId, statusTag, apiEntry = null, pushHistory = SAVE_ON_LEAD) {
   if (!leadId) return;
 
+  const lockKey = `${LENDER_NAME}_lock`;
   const updateDoc = {
     $addToSet: {
       processed: `${LENDER_NAME}: ${statusTag}`,
     },
+    $unset: {
+      [lockKey]: "",
+    },
   };
 
-  if (SAVE_ON_LEAD && apiEntry) {
+  if (pushHistory && apiEntry) {
+    const nowIso = new Date().toISOString();
     updateDoc.$push = {
       RefArr: {
         name: LENDER_NAME,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       },
       apiResponse: {
         name: LENDER_NAME,
         ...apiEntry,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       },
     };
   }
@@ -309,7 +328,7 @@ async function markLeadStatus(leadCol, leadId, statusTag, apiEntry = null) {
 
 async function processLead(item, leadCol, responseCol) {
   currentActiveRequests++;
-  const mobile = item.phone || item.mobile || item.contact || "";
+  const mobile = String(item.phone || item.mobile || item.contact || "").replace(/\D/g, "");
   log("INFO", `🟢 [START] Lead: ${mobile} | Active: ${currentActiveRequests}`);
 
   try {
@@ -319,16 +338,23 @@ async function processLead(item, leadCol, responseCol) {
         "WARN",
         `Skipped lead ${mobile} due to: ${skipResult.reason} | ${JSON.stringify(skipResult.meta)}`
       );
-      await markLeadStatus(leadCol, item._id, `skipped_${skipResult.reason}`);
+      await markLeadStatus(
+        leadCol,
+        item._id,
+        `skipped_${skipResult.reason}`,
+        { skipReason: skipResult.reason, meta: skipResult.meta },
+        SAVE_NON_API_ON_LEAD
+      );
       return false;
     }
 
     const email = item.email || "test@gmail.com";
+    const validPan = normalizePan(item.pan);
 
     // 1. Check Duplicate Lead API
     const duplicatePayload = {
       partner_name: PARTNER_NAME,
-      mobile_no: String(mobile),
+      mobile_no: mobile,
       email_id: String(email),
     };
 
@@ -341,17 +367,17 @@ async function processLead(item, leadCol, responseCol) {
       await responseCol.insertOne({
         phone: mobile,
         name: item.name || "",
-        pan: item.pan || "",
+        pan: validPan,
         status: "NOT_ELIGIBLE",
         api_response: casheResponseObj,
         createdAt: new Date().toISOString().slice(0, 10),
       });
 
-      await markLeadStatus(leadCol, item._id, "NOT_ELIGIBLE", casheResponseObj);
+      await markLeadStatus(leadCol, item._id, "NOT_ELIGIBLE", casheResponseObj, SAVE_NON_API_ON_LEAD);
       return false;
     }
 
-    // 2. Create Customer API
+    // 2. Create Customer API (omit Aadhaar fields when not present/valid)
     const { firstName, lastName } = parseName(item.name);
     const formattedDob = formatDOBCasheDDMMYYYY(item.dob);
     const monthlyIncome = parseMonthlyIncome(item);
@@ -370,7 +396,7 @@ async function processLead(item, leadCol, responseCol) {
       City: String(item.city || "Fatehabad"),
       State: String(item.state || "HARYANA").toUpperCase(),
       "Type of Accommodation": String(item.accommodationType || "Own"),
-      PAN: String(item.pan || "ABCDE1234F").toUpperCase(),
+      PAN: validPan,
       "Highest Qualification": String(item.qualification || "Postgraduate"),
       residing_with: String(item.residingWith || "Family"),
       number_of_years_at_current_address: String(item.yearsAtAddress || "More than five years"),
@@ -465,7 +491,7 @@ async function processLead(item, leadCol, responseCol) {
     await responseCol.insertOne({
       phone: mobile,
       name: item.name || "",
-      pan: item.pan || "",
+      pan: validPan,
       status: isSuccess ? "SUCCESS_PROCESSED" : "FAILED_RESPONSE",
       api_response: casheResponseObj,
       createdAt: new Date().toISOString().slice(0, 10),
@@ -475,7 +501,8 @@ async function processLead(item, leadCol, responseCol) {
       leadCol,
       item._id,
       isSuccess ? "SUCCESS" : "FAILED_RESPONSE",
-      casheResponseObj
+      casheResponseObj,
+      SAVE_ON_LEAD
     );
 
     return isSuccess;
@@ -486,13 +513,13 @@ async function processLead(item, leadCol, responseCol) {
     await responseCol.insertOne({
       phone: mobile,
       name: item.name || "",
-      pan: item.pan || "",
+      pan: normalizePan(item.pan) || item.pan || "",
       status: "FAILED_ERROR",
       api_response: { error: errData },
       createdAt: new Date().toISOString().slice(0, 10),
     });
 
-    await markLeadStatus(leadCol, item._id, "ERROR", { error: errData });
+    await markLeadStatus(leadCol, item._id, "ERROR", { error: errData }, SAVE_NON_API_ON_LEAD);
     return false;
   } finally {
     currentActiveRequests = Math.max(0, currentActiveRequests - 1);
@@ -500,21 +527,56 @@ async function processLead(item, leadCol, responseCol) {
   }
 }
 
-async function workerLoop(workerId, leadCol, responseCol) {
-  const query = {
-    processed: {
-      $not: { $regex: new RegExp(`^${LENDER_NAME}:`, "i") },
+async function recoverStaleLocks(leadCol) {
+  const cutoff = new Date(Date.now() - STALE_LOCK_MINUTES * 60 * 1000);
+  const lockKey = `${LENDER_NAME}_lock`;
+
+  const res = await leadCol.updateMany(
+    {
+      [lockKey]: { $lt: cutoff },
+      processed: { $not: { $regex: new RegExp(`^${LENDER_NAME}: (SUCCESS|NOT_ELIGIBLE|skipped_)`, "i") } },
     },
+    {
+      $unset: { [lockKey]: "" },
+      $pull: { processed: `${LENDER_NAME}: IN_PROGRESS` },
+    }
+  );
+
+  if (res.modifiedCount > 0) {
+    log("WARN", `♻️ Recovered ${res.modifiedCount} stale ${LENDER_NAME} locks.`);
+  }
+}
+
+async function workerLoop(workerId, leadCol, responseCol) {
+  const lockKey = `${LENDER_NAME}_lock`;
+  const query = {
+    $and: [
+      { [lockKey]: { $exists: false } },
+      {
+        $or: [
+          { processed: { $exists: false } },
+          { processed: { $not: { $regex: new RegExp(`^${LENDER_NAME}:`, "i") } } },
+        ],
+      },
+    ],
   };
 
   const lockUpdate = {
+    $set: { [lockKey]: new Date() },
     $addToSet: { processed: `${LENDER_NAME}: IN_PROGRESS` },
   };
 
   while (true) {
-    const lead = await leadCol.findOneAndUpdate(query, lockUpdate, {
-      returnDocument: "after",
-    });
+    let lead = null;
+    try {
+      lead = await leadCol.findOneAndUpdate(query, lockUpdate, {
+        returnDocument: "after",
+      });
+    } catch (err) {
+      log("ERROR", `Worker #${workerId} DB query failed: ${err.message}`);
+      await sleep(1000);
+      continue;
+    }
 
     if (!lead) {
       log("INFO", `✅ Worker #${workerId}: Queue empty, exiting.`);
@@ -554,6 +616,8 @@ async function main() {
     const responseCol = db.collection(RESPONSE_COLLECTION);
 
     await leadCol.createIndex({ processed: 1 }).catch(() => {});
+    await leadCol.createIndex({ [`${LENDER_NAME}_lock`]: 1 }).catch(() => {});
+    await recoverStaleLocks(leadCol);
 
     const workers = [];
     for (let i = 1; i <= CONCURRENCY_LIMIT; i++) {
